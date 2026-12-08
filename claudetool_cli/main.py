@@ -184,7 +184,7 @@ def merge(project, incoming, baseline, excludes, conflicts_dir):
 
 
 REMOTE_PREPARE = r'''
-import json, pathlib, shutil, sys
+import json, pathlib, shutil, subprocess, sys
 root, project_id, create = sys.argv[1:]
 base = pathlib.Path(root).expanduser().absolute() / project_id
 marker = base / 'owner.json'
@@ -207,7 +207,10 @@ elif not work.is_dir():
     raise SystemExit('workspace missing; refusing to treat it as deleted files')
 if not shutil.which('rsync'):
     raise SystemExit('server requires rsync')
-print(json.dumps({'path': str(work)}))
+version = subprocess.run(['rsync', '--version'], capture_output=True, text=True, check=True).stdout
+help_text = subprocess.run(['rsync', '--help'], capture_output=True, text=True, check=True).stdout
+print(json.dumps({'path': str(work), 'rsync_version': version,
+                  'rsync_protect_args': '--protect-args' in help_text or '--secluded-args' in help_text}))
 '''
 
 
@@ -225,18 +228,42 @@ class Remote:
             self.ssh += ["-i", str(Path(config["identity"]).expanduser())]
 
     def prepare(self, project_id, create):
+        version = subprocess.run(["rsync", "--version"], capture_output=True,
+                                 text=True, check=True).stdout
+        help_text = subprocess.run(["rsync", "--help"], capture_output=True,
+                                   text=True, check=True).stdout
         command = shlex.join(["python3", "-c", REMOTE_PREPARE,
                               self.config["remote_root"], project_id, "yes" if create else "no"])
         result = subprocess.run(self.ssh + [self.host, command], stdout=subprocess.PIPE,
                                 text=True, check=True)
         try:
-            return json.loads(result.stdout)["path"]
+            info = json.loads(result.stdout)
+            self.protect_args = (info["rsync_protect_args"] and
+                                 ("--protect-args" in help_text or "--secluded-args" in help_text))
+            def label(output):
+                return " / ".join(line.strip() for line in output.splitlines()
+                                  if "version" in line.lower()) or output.strip()
+            self.rsync_versions = f"本机 {label(version)}；远端 {label(info['rsync_version'])}"
+            say(f"rsync 版本：{self.rsync_versions}")
+            path = info["path"]
+            # Legacy rsync passes this path through the remote shell. Limit it
+            # to literal shell-safe characters; never silently lose quoting.
+            if not self.protect_args:
+                if not re.fullmatch(r"/[A-Za-z0-9_./-]+", path):
+                    raise RuntimeError(
+                        f"旧版 rsync 无法安全同步此远端路径：{path}。"
+                        f"{self.rsync_versions}。请将两端升级为 rsync 3.x，"
+                        "或用 --remote-root 指定仅含字母、数字、_、-、.、/ 的绝对路径。")
+                say("rsync 使用旧版兼容模式（远端路径已通过安全检查）。")
+            return path
         except (ValueError, KeyError) as exc:
             raise RuntimeError("远端返回了无效路径；请检查 shell 启动脚本是否向 stdout 输出内容") from exc
 
     def sync(self, local, remote_path, excludes, upload=False):
-        command = ["rsync", "-rltp", "--links", "--checksum", "--protect-args",
-                   "-e", shlex.join(self.ssh)]
+        command = ["rsync", "-rltp", "--links", "--checksum"]
+        if self.protect_args:
+            command += ["--protect-args"]
+        command += ["-e", shlex.join(self.ssh)]
         for pattern in excludes:
             command += ["--exclude", pattern]
         remote_spec = f"{self.host}:{remote_path}/"

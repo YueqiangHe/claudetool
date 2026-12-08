@@ -8,6 +8,8 @@
 
 本机需要 Python 3.10+、OpenSSH 客户端、rsync。服务器需要 Python 3、rsync、Bash，以及已经安装并完成认证、可以正常运行的 Claude Code。工具不安装 Claude Code，不修改其认证方式。服务器也需要具备项目编译、测试所需的运行环境。
 
+连接时会检测并显示本机和服务器的 rsync 具体版本，同时检查参数支持情况。两端都支持时使用 `--protect-args`；macOS 旧版 rsync 2.6.9 或不支持该参数的 openrsync 使用兼容模式，远端工作区绝对路径只能包含字母、数字、`_`、`-`、`.` 和 `/`（默认路径通常满足）。远端路径含空格等特殊字符时，请更换 `--remote-root`，或升级两端 rsync 至支持该参数的 3.x 版本。Mac 可用 `brew install rsync` 安装，再用 `which rsync` 和 `rsync --version` 确认 claudetool 启动环境的 PATH 优先使用新版本。
+
 安装本地命令：
 
 ```bash

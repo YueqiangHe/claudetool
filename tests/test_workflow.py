@@ -114,6 +114,40 @@ raise SystemExit(int(os.environ.get('AGENT_EXIT', '0')))
         self.assertEqual((self.project / ".env").read_text(), "secret")
         self.assertFalse((self.project / ".claudetool/pending.json").exists())
 
+    def legacy_rsync(self):
+        # Emulate macOS rsync's unsupported option while running real transfers.
+        wrapper = self.bin / "rsync"
+        wrapper.write_text("#!/usr/bin/env python3\n" +
+            "import os, sys\n" +
+            "if sys.argv[1:] == ['--version']:\n"
+            "    print('rsync  version 2.6.9  protocol version 29'); sys.exit(0)\n"
+            "if sys.argv[1:] == ['--help']:\n"
+            "    print('usage: rsync [options] source destination'); sys.exit(0)\n"
+            "if '--protect-args' in sys.argv:\n"
+            "    sys.exit('unrecognized option --protect-args')\n" +
+            f"os.execv({shutil.which('rsync')!r}, ['rsync'] + sys.argv[1:])\n")
+        wrapper.chmod(0o755)
+
+    def test_legacy_rsync_full_workflow(self):
+        self.legacy_rsync()
+        setup = self.invoke("init", "--remote-root", str(self.root / "legacy-workspaces"))
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        code, output = self.session()
+        self.assertEqual(code, 0, output)
+        self.assertIn("2.6.9", output)
+        self.assertIn("旧版兼容模式", output)
+        self.assertEqual((self.project / "source.txt").read_text(), "remote edit")
+        self.assertEqual((self.project / ".env").read_text(), "secret")
+
+    def test_legacy_rsync_rejects_unsafe_remote_path_before_upload(self):
+        self.legacy_rsync()
+        code, output = self.session()
+        self.assertEqual(code, 1, output)
+        self.assertIn("2.6.9", output)
+        self.assertIn("--remote-root", output)
+        self.assertNotIn("TERMINAL_OK", output)
+        self.assertFalse((self.project / ".claudetool/pending.json").exists())
+
     def test_disconnected_session_blocks_upload_and_can_pull(self):
         self.env["AGENT_EXIT"] = "255"
         code, output = self.session()
