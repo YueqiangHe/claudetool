@@ -1,0 +1,412 @@
+"""Integration tests for the self-hosted Web UI and HTTP/SSE API."""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from claudetool_web.server import create_server_from_args
+
+
+FAKE_CLAUDE_SCRIPT = r'''import json, os, pathlib, sys, time
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("2.0.99 (Fake Claude Code)")
+    raise SystemExit(0)
+if "--help" in args:
+    print("Usage: claude [options]\n  --include-partial-messages\n  --append-system-prompt")
+    raise SystemExit(0)
+
+if "--" not in args:
+    print("missing -- separator", file=sys.stderr)
+    raise SystemExit(2)
+
+sep = args.index("--")
+flags = args[:sep]
+prompt = args[sep + 1]
+
+resume_id = None
+if "--resume" in flags:
+    resume_id = flags[flags.index("--resume") + 1]
+
+model = "claude-sonnet-test"
+if "--model" in flags:
+    model = flags[flags.index("--model") + 1]
+
+if prompt == "SLOW":
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": "csess-slow", "model": model}), flush=True)
+    time.sleep(10)
+    raise SystemExit(0)
+
+if prompt == "FAIL":
+    print("simulated stderr failure", file=sys.stderr, flush=True)
+    raise SystemExit(3)
+
+session_id = resume_id or "csess-001"
+print(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": session_id,
+    "model": model,
+    "tools": ["Read", "Bash"],
+    "cwd": str(pathlib.Path.cwd()),
+}), flush=True)
+
+reply = f"echo:{prompt}" if not resume_id else f"resumed({resume_id}):{prompt}"
+for ch in [reply[:5], reply[5:]]:
+    if ch:
+        print(json.dumps({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": ch}},
+        }), flush=True)
+
+print(json.dumps({
+    "type": "assistant",
+    "session_id": session_id,
+    "message": {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "checking project"},
+            {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"file_path": "README.md"}},
+            {"type": "text", "text": reply},
+        ],
+    },
+}), flush=True)
+
+print(json.dumps({
+    "type": "user",
+    "session_id": session_id,
+    "message": {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "file contents", "is_error": False},
+        ],
+    },
+}), flush=True)
+
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "session_id": session_id,
+    "result": reply,
+    "is_error": False,
+    "total_cost_usd": 0.0125,
+    "duration_ms": 150,
+    "usage": {"input_tokens": 10, "output_tokens": 20},
+}), flush=True)
+'''
+
+
+class WebApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.subproject = self.workspace / "subapp"
+        self.subproject.mkdir()
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        self.data_dir = self.root / "webdata"
+
+        self.fake_claude = self.root / "fake_claude.py"
+        self.fake_claude.write_text(FAKE_CLAUDE_SCRIPT, encoding="utf-8")
+
+        args = argparse.Namespace(
+            host="127.0.0.1",
+            port=0,
+            token="secret-test-token",
+            no_auth=False,
+            claude_command=shlex.join([sys.executable, str(self.fake_claude)]),
+            cwd=self.workspace,
+            workspace_root=[self.workspace],
+            allow_any_cwd=False,
+            data_dir=self.data_dir,
+            model=None,
+            permission_mode=None,
+            allowed_tools=None,
+            max_turns=None,
+            login_shell="never",
+            cors_origin="*",
+        )
+        self.server, self.token = create_server_from_args(args)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        token: str | None = "secret-test-token",
+    ) -> tuple[int, dict]:
+        headers = {}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        req = Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    def stream_sse(self, path: str, body: dict) -> tuple[int, list[tuple[str, dict]]]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request(
+                "POST",
+                path,
+                body=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                },
+            )
+            resp = conn.getresponse()
+            events: list[tuple[str, dict]] = []
+            current_event = "message"
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8").rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    current_event = line[6:].strip()
+                elif line.startswith("data:"):
+                    payload = line[5:].strip()
+                    events.append((current_event, json.loads(payload)))
+            return resp.status, events
+        finally:
+            conn.close()
+
+    def test_html_health_and_auth(self) -> None:
+        with urlopen(f"http://127.0.0.1:{self.port}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("claudetool Web", html)
+
+        status, health = self.request_json("GET", "/api/health", token=None)
+        self.assertEqual(status, 200)
+        self.assertTrue(health["auth_required"])
+        self.assertTrue(health["claude_available"])
+        self.assertIn("2.0.99", health["claude_version"])
+
+        status, _ = self.request_json("GET", "/api/sessions", token=None)
+        self.assertEqual(status, 401)
+        status, _ = self.request_json("GET", "/api/sessions", token="wrong")
+        self.assertEqual(status, 401)
+
+        status, ses = self.request_json("GET", "/api/sessions?token=secret-test-token", token=None)
+        self.assertEqual(status, 200)
+        self.assertEqual(ses["sessions"], [])
+
+    def test_workspace_isolation(self) -> None:
+        status, err = self.request_json("POST", "/api/sessions", {"cwd": str(self.outside)})
+        self.assertEqual(status, 403)
+        self.assertIn("工作目录", err["error"])
+
+        status, created = self.request_json("POST", "/api/sessions", {"cwd": str(self.subproject)})
+        self.assertEqual(status, 201)
+        self.assertEqual(created["session"]["cwd"], str(self.subproject.resolve()))
+
+    def test_session_streaming_resume_and_persistence(self) -> None:
+        status, created = self.request_json("POST", "/api/sessions", {"title": "测试项目"})
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        # First turn: SSE stream
+        status, events = self.stream_sse(f"/api/sessions/{sid}/chat", {"prompt": "hello", "stream": True})
+        self.assertEqual(status, 200)
+        names = [name for name, _ in events]
+        self.assertIn("start", names)
+        self.assertIn("init", names)
+        self.assertIn("delta", names)
+        self.assertIn("message", names)
+        self.assertIn("tool_result", names)
+        self.assertEqual(names[-1], "done")
+
+        done = dict(events)["done"]
+        self.assertFalse(done["is_error"])
+        self.assertEqual(done["claude_session_id"], "csess-001")
+        self.assertEqual(done["result"], "echo:hello")
+
+        # Second turn: blocking JSON verifies --resume csess-001
+        status, reply2 = self.request_json(
+            "POST",
+            f"/api/sessions/{sid}/chat",
+            {"prompt": "follow up", "stream": False},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(reply2["result"], "resumed(csess-001):follow up")
+
+        # Verify persisted history + cost
+        status, detail = self.request_json("GET", f"/api/sessions/{sid}")
+        self.assertEqual(status, 200)
+        session = detail["session"]
+        self.assertEqual(len(session["messages"]), 4)
+        self.assertAlmostEqual(session["total_cost_usd"], 0.025, places=6)
+        self.assertEqual(session["messages"][1]["tool_uses"][0]["name"], "Read")
+        self.assertEqual(session["messages"][1]["tool_results"][0]["content"], "file contents")
+
+        # Rename & delete
+        status, updated = self.request_json("PATCH", f"/api/sessions/{sid}", {"title": "新标题"})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["session"]["title"], "新标题")
+
+        status, deleted = self.request_json("DELETE", f"/api/sessions/{sid}")
+        self.assertEqual(status, 200)
+        self.assertTrue(deleted["deleted"])
+
+    def test_direct_chat_and_openai_endpoint(self) -> None:
+        status, data = self.request_json("POST", "/api/chat", {"prompt": "quick ping"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["result"], "echo:quick ping")
+        self.assertTrue(data["session_id"])
+
+        # Non-streaming OpenAI compatible
+        status, oai = self.request_json(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "claude-sonnet-test", "messages": [{"role": "user", "content": "hi oai"}], "stream": False},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(oai["object"], "chat.completion")
+        self.assertEqual(oai["choices"][0]["message"]["content"], "echo:hi oai")
+
+        # Streaming OpenAI compatible
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"messages": [{"role": "user", "content": "stream oai"}], "stream": True}).encode(),
+                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            body = resp.read().decode("utf-8")
+            self.assertIn("chat.completion.chunk", body)
+            self.assertIn("data: [DONE]", body)
+        finally:
+            conn.close()
+
+    def test_error_exit_and_stop_active_run(self) -> None:
+        status, fail_res = self.request_json("POST", "/api/chat", {"prompt": "FAIL"})
+        self.assertEqual(status, 502)
+        self.assertTrue(fail_res["is_error"])
+        self.assertIn("simulated stderr failure", fail_res["error"])
+
+        status, created = self.request_json("POST", "/api/sessions", {"title": "slow"})
+        self.assertEqual(status, 201)
+        sid = created["session"]["id"]
+
+        result_holder: dict[str, object] = {}
+
+        def run_slow() -> None:
+            result_holder["res"] = self.stream_sse(f"/api/sessions/{sid}/chat", {"prompt": "SLOW", "stream": True})
+
+        t = threading.Thread(target=run_slow, daemon=True)
+        t.start()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.server.context.runner.is_running(sid):
+                break
+            time.sleep(0.05)
+        self.assertTrue(self.server.context.runner.is_running(sid))
+
+        # Concurrent run on same session must be rejected
+        status, conflict = self.request_json("POST", f"/api/sessions/{sid}/chat", {"prompt": "hi", "stream": False})
+        self.assertEqual(status, 409)
+        self.assertIn("正在生成", conflict["error"])
+
+        status, stopped = self.request_json("POST", f"/api/sessions/{sid}/stop", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(stopped["stopped"])
+
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        status, events = result_holder["res"]  # type: ignore[misc]
+        self.assertEqual(status, 200)
+        done = dict(events)["done"]
+        self.assertTrue(done["cancelled"])
+
+    def test_cli_entrypoints_help(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        cmd = [sys.executable, str(root / "claudetool-web"), "--help"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--port", res.stdout)
+
+    def test_default_no_token_allows_direct_access(self) -> None:
+        args = argparse.Namespace(
+            host="127.0.0.1",
+            port=0,
+            token=None,
+            random_token=False,
+            no_auth=False,
+            claude_command=shlex.join([sys.executable, str(self.fake_claude)]),
+            cwd=self.workspace,
+            workspace_root=[self.workspace],
+            allow_any_cwd=False,
+            data_dir=self.root / "webdata-open",
+            model=None,
+            permission_mode=None,
+            allowed_tools=None,
+            max_turns=None,
+            login_shell="never",
+            cors_origin=None,
+        )
+        open_server, open_token = create_server_from_args(args)
+        self.assertIsNone(open_token)
+        open_port = open_server.server_address[1]
+        open_thread = threading.Thread(target=open_server.serve_forever, daemon=True)
+        open_thread.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{open_port}/api/health", timeout=5) as resp:
+                health = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(health["auth_required"])
+            req = Request(
+                f"http://127.0.0.1:{open_port}/api/chat",
+                data=json.dumps({"prompt": "direct open"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                reply = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(reply["result"], "echo:direct open")
+        finally:
+            open_server.shutdown()
+            open_server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

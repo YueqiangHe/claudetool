@@ -1,2 +1,0 @@
-[console_scripts]
-claudetool = claudetool_cli.main:main

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claudetool-web"
+version = "0.1.0"
+description = "Self-hosted Web UI and HTTP/SSE API for Claude Code"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+claudetool-web = "claudetool_web.server:main"
+
+[tool.setuptools.packages.find]
+include = ["claudetool_web*"]
+
+[tool.setuptools.package-data]
+claudetool_web = ["static/*"]
