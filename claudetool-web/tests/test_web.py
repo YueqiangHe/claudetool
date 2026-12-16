@@ -606,6 +606,184 @@ class WebApiTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_file_upload_list_download_delete_and_security(self) -> None:
+        boundary = "----TestBoundary7890"
+        bin_payload = bytes(range(256)) * 4
+        text_payload = "你好 Claude，这是上传的测试内容\n".encode("utf-8")
+        multipart = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="cwd"\r\n\r\n'
+            f"{self.subproject}\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="notes.txt"\r\n'
+            "Content-Type: text/plain\r\n\r\n"
+        ).encode("utf-8") + text_payload + (
+            f"\r\n--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="sample.bin"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8") + bin_payload + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        req = Request(
+            f"http://127.0.0.1:{self.port}/api/files/upload",
+            data=multipart,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+            method="POST",
+        )
+        with urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 201)
+            up_data = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(len(up_data["files"]), 2)
+        self.assertEqual((self.subproject / "notes.txt").read_bytes(), text_payload)
+        self.assertEqual((self.subproject / "sample.bin").read_bytes(), bin_payload)
+
+        # Raw octet-stream upload into nested subdir
+        raw_req = Request(
+            f"http://127.0.0.1:{self.port}/api/files/upload?filename=docs/hello.md",
+            data=b"# hello\n",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/octet-stream",
+            },
+            method="POST",
+        )
+        with urlopen(raw_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 201)
+        self.assertEqual((self.workspace / "docs" / "hello.md").read_bytes(), b"# hello\n")
+
+        # Reject path traversal on upload and download
+        bad_req = Request(
+            f"http://127.0.0.1:{self.port}/api/files/upload?filename=../escape.txt",
+            data=b"bad",
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(bad_req, timeout=5)
+        self.assertEqual(ctx.exception.code, 400)
+
+        # List files
+        from urllib.parse import urlencode
+        qs = urlencode({"cwd": str(self.subproject)})
+        st, listed = self.request_json("GET", f"/api/files?{qs}")
+        self.assertEqual(st, 200)
+        names = [f["relative_path"] for f in listed["files"]]
+        self.assertEqual(names, ["notes.txt", "sample.bin"])
+
+        # Download binary file and verify exact bytes
+        dl_qs = urlencode({"cwd": str(self.subproject), "path": "sample.bin"})
+        dl_req = Request(
+            f"http://127.0.0.1:{self.port}/api/files/download?{dl_qs}",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with urlopen(dl_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.read(), bin_payload)
+
+        # Delete file
+        st, deleted = self.request_json("DELETE", f"/api/files?{dl_qs}")
+        self.assertEqual(st, 200)
+        self.assertTrue(deleted["deleted"])
+        self.assertFalse((self.subproject / "sample.bin").exists())
+
+    def test_register_limit_per_ip_and_persistence(self) -> None:
+        data_dir = self.root / "webdata-reglimit"
+
+        def make_srv():
+            args = argparse.Namespace(
+                host="127.0.0.1",
+                port=0,
+                token=None,
+                random_token=False,
+                no_auth=False,
+                server_user=["root"],
+                server_password="pw",
+                max_register_per_ip=3,
+                trust_proxy=False,
+                claude_command=shlex.join([sys.executable, str(self.fake_claude)]),
+                cwd=None,
+                workspaces_dir=None,
+                workspace_root=[],
+                allow_any_cwd=False,
+                data_dir=data_dir,
+                model=None,
+                permission_mode=None,
+                allowed_tools=None,
+                max_turns=None,
+                login_shell="never",
+                cors_origin=None,
+            )
+            srv, _ = create_server_from_args(args)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            return srv
+
+        srv = make_srv()
+        port = srv.server_address[1]
+
+        def call_reg(opener, username: str, extra_headers: dict | None = None) -> tuple[int, dict]:
+            req = Request(
+                f"http://127.0.0.1:{port}/api/auth/register",
+                data=json.dumps({"username": username, "password": "pw1234"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", **(extra_headers or {})},
+                method="POST",
+            )
+            try:
+                with opener.open(req, timeout=10) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except HTTPError as err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+        try:
+            opener = build_opener(HTTPCookieProcessor(CookieJar()))
+            srv_req = Request(
+                f"http://127.0.0.1:{port}/api/auth/server-login",
+                data=json.dumps({"username": "root", "password": "pw"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(srv_req, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+
+            for uname in ("u1", "u2", "u3"):
+                st, res = call_reg(opener, uname)
+                self.assertEqual(st, 201, res)
+
+            # 4th registration request from same IP must fail with 429
+            st, blocked = call_reg(opener, "u4")
+            self.assertEqual(st, 429)
+            self.assertIn("3", blocked["error"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Restarting server against same data_dir preserves the per-IP registration limit
+        srv2 = make_srv()
+        port = srv2.server_address[1]
+        try:
+            opener2 = build_opener(HTTPCookieProcessor(CookieJar()))
+            srv_req2 = Request(
+                f"http://127.0.0.1:{port}/api/auth/server-login",
+                data=json.dumps({"username": "root", "password": "pw"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener2.open(srv_req2, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+            st, blocked2 = call_reg(opener2, "u5")
+            self.assertEqual(st, 429)
+            self.assertIn("3", blocked2["error"])
+
+            # Without --trust-proxy, non-loopback peer IP would ignore XFF; with loopback, XFF overrides
+            # Verify XFF from loopback can simulate another client IP and succeed
+            st, other_ip = call_reg(opener2, "u5", {"X-Forwarded-For": "198.51.100.10"})
+            self.assertEqual(st, 201, other_ip)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

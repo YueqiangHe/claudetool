@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 import getpass
 import hmac
 from http import HTTPStatus
@@ -8,6 +10,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import json
+import mimetypes
 import os
 from pathlib import Path
 import queue
@@ -15,7 +18,7 @@ import secrets
 import ssl
 import sys
 import time
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from claudetool_web.auth import AuthManager
 from claudetool_web.runner import (
@@ -27,6 +30,7 @@ from claudetool_web.runner import (
 
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 SERVER_COOKIE_NAME = "ct_srv"
 USER_COOKIE_NAME = "ct_usr"
 
@@ -52,6 +56,8 @@ class WebAppContext:
         allowed_server_users: list[str] | None = None,
         server_password: str | None = None,
         server_verifier: object | None = None,
+        max_register_per_ip: int = 3,
+        trust_proxy: bool = False,
         cors_origin: str | None = None,
     ) -> None:
         self.config = config
@@ -62,6 +68,7 @@ class WebAppContext:
         else:
             resolved_mode = auth_mode
         self.auth_token = auth_token
+        self.trust_proxy = trust_proxy
         self.auth = AuthManager(
             config.data_dir,
             auth_mode=resolved_mode,
@@ -69,6 +76,7 @@ class WebAppContext:
             allowed_server_users=allowed_server_users,
             server_password=server_password,
             server_verifier=server_verifier,
+            max_register_per_ip=max_register_per_ip,
         )
         self.cors_origin = cors_origin
         self.index_html = load_index_html()
@@ -135,10 +143,12 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         return self.server.context
 
     def _client_ip(self) -> str:
-        forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        if forwarded:
-            return forwarded
-        return str(self.client_address[0]) if self.client_address else "unknown"
+        peer = str(self.client_address[0]) if self.client_address else "unknown"
+        if self.ctx.trust_proxy or peer in ("127.0.0.1", "::1"):
+            forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            if forwarded:
+                return forwarded
+        return peer
 
     def _cookies(self) -> dict[str, str]:
         raw = self.headers.get("Cookie", "")
@@ -366,6 +376,24 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/files":
+            raw_cwd = query.get("cwd", [None])[0]
+            try:
+                cwd = self.ctx.config.resolve_cwd(raw_cwd, owner=owner)
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            files = self.ctx.config.list_workspace_files(cwd)
+            self._send_json(HTTPStatus.OK, {"cwd": str(cwd), "files": files})
+            return
+
+        if path == "/api/files/download":
+            self._handle_file_download(query, owner=owner)
+            return
+
         if path == "/api/sessions":
             sessions = self.ctx.store.list_sessions(owner=owner)
             active = set(self.ctx.runner.active_session_ids())
@@ -403,6 +431,14 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+
+        if path == "/api/files/upload":
+            owner = self._resolve_owner(query)
+            if owner is None:
+                self.close_connection = True
+                return
+            self._handle_file_upload(query, owner=owner)
+            return
 
         try:
             body = self._read_json_body()
@@ -537,6 +573,13 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             return
         if not self._require_server_gate():
             return
+        allowed, _ = self.ctx.auth.consume_register_quota(self._client_ip())
+        if not allowed:
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": f"同一 IP 的注册请求不能超过 {self.ctx.auth.max_register_per_ip} 个"},
+            )
+            return
         username = body.get("username")
         password = body.get("password")
         if not isinstance(username, str) or not isinstance(password, str):
@@ -598,6 +641,23 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         owner = self._resolve_owner(query)
         if owner is None:
             return
+        if path == "/api/files":
+            raw_cwd = query.get("cwd", [None])[0]
+            rel_path = query.get("path", [""])[0]
+            try:
+                cwd = self.ctx.config.resolve_cwd(raw_cwd, owner=owner)
+                deleted = self.ctx.config.delete_workspace_file(cwd, rel_path)
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if not deleted:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"})
+                return
+            self._send_json(HTTPStatus.OK, {"deleted": True, "path": rel_path})
+            return
         if not path.startswith("/api/sessions/"):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
             return
@@ -649,6 +709,23 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         owner = self._resolve_owner(query)
         if owner is None:
             return
+        if path == "/api/files":
+            raw_cwd = query.get("cwd", [None])[0]
+            rel_path = query.get("path", [""])[0]
+            try:
+                cwd = self.ctx.config.resolve_cwd(raw_cwd, owner=owner)
+                deleted = self.ctx.config.delete_workspace_file(cwd, rel_path)
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if not deleted:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"})
+                return
+            self._send_json(HTTPStatus.OK, {"deleted": True, "path": rel_path})
+            return
         if not path.startswith("/api/sessions/"):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
             return
@@ -675,6 +752,111 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "会话不存在"})
             return
         self._send_json(HTTPStatus.OK, {"deleted": True, "session_id": session_id})
+
+    def _handle_file_download(self, query: dict[str, list[str]], *, owner: str) -> None:
+        raw_cwd = query.get("cwd", [None])[0]
+        rel_path = query.get("path", [""])[0]
+        try:
+            cwd = self.ctx.config.resolve_cwd(raw_cwd, owner=owner)
+            target, rel = self.ctx.config.safe_workspace_target(cwd, rel_path)
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        if not target.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"文件不存在：{rel}"})
+            return
+        data = target.read_bytes()
+        ctype, _ = mimetypes.guess_type(target.name)
+        self.send_response(HTTPStatus.OK)
+        self._add_common_headers()
+        self.send_header("Content-Type", ctype or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        encoded_name = quote(target.name)
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_file_upload(self, query: dict[str, list[str]], *, owner: str) -> None:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少 Content-Length 请求头"})
+            return
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的 Content-Length"})
+            return
+        if length < 0 or length > MAX_UPLOAD_BYTES:
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": f"上传内容过大（最大支持 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB）"},
+            )
+            return
+        raw_body = self.rfile.read(length)
+        content_type = self.headers.get("Content-Type", "")
+
+        raw_cwd = query.get("cwd", [None])[0]
+        overwrite = query.get("overwrite", ["true"])[0].lower() != "false"
+        uploaded_items: list[tuple[str, bytes]] = []
+
+        if "multipart/form-data" in content_type.lower():
+            header_block = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="replace")
+            msg = BytesParser(policy=email_default_policy).parsebytes(header_block + raw_body)
+            if not msg.is_multipart():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无法解析 multipart/form-data 上传内容"})
+                return
+            rel_overrides: list[str] = []
+            for part in msg.iter_parts():
+                field_name = part.get_param("name", header="content-disposition")
+                filename = part.get_filename()
+                if filename is None:
+                    val = part.get_content() if part.get_content_maintype() == "text" else (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
+                    if field_name == "cwd" and val.strip():
+                        raw_cwd = val.strip()
+                    elif field_name == "overwrite":
+                        overwrite = val.strip().lower() != "false"
+                    elif field_name == "relative_path" and val.strip():
+                        rel_overrides.append(val.strip())
+                else:
+                    payload = part.get_payload(decode=True)
+                    if payload is None:
+                        payload = b""
+                    uploaded_items.append((filename, payload))
+            if len(rel_overrides) == len(uploaded_items) and uploaded_items:
+                uploaded_items = [(rel_overrides[i], uploaded_items[i][1]) for i in range(len(uploaded_items))]
+        else:
+            raw_name = self.headers.get("X-Filename") or query.get("filename", [""])[0]
+            if not raw_name:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请使用 multipart/form-data 上传，或提供 ?filename= 参数"})
+                return
+            uploaded_items.append((unquote(raw_name), raw_body))
+
+        if not uploaded_items:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "未收到任何上传文件"})
+            return
+
+        try:
+            cwd = self.ctx.config.resolve_cwd(raw_cwd, owner=owner)
+            saved = [
+                self.ctx.config.save_uploaded_file(cwd, name, data, overwrite=overwrite)
+                for name, data in uploaded_items
+            ]
+        except FileExistsError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            return
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.CREATED, {"cwd": str(cwd), "files": saved})
 
     def _handle_direct_chat(self, body: dict, *, owner: str) -> None:
         session_id = body.get("session_id")
@@ -986,6 +1168,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-auth", action="store_true", help="关闭所有认证（仅限受信内网或本地调试）")
     p.add_argument("--server-user", action="append", default=[], help="允许验证服务器登录的系统用户名，可重复，默认不限制")
     p.add_argument("--server-password", help="可选：自定义服务器登录密码（不传则通过 Linux PAM 校验真实系统密码）")
+    p.add_argument("--max-register-per-ip", type=int, default=3, help="同一 IP 最多允许发起的注册请求数，默认 3")
+    p.add_argument("--trust-proxy", action="store_true", help="信任反向代理传入的 X-Forwarded-For 请求头来识别客户端 IP")
     p.add_argument(
         "--claude-command",
         default=os.environ.get("CLAUDETOOL_CLAUDE_COMMAND", "claude"),
@@ -1051,6 +1235,8 @@ def create_server_from_args(args: argparse.Namespace, extra_args: list[str] | No
         auth_mode=auth_mode,
         allowed_server_users=list(getattr(args, "server_user", []) or []) or None,
         server_password=getattr(args, "server_password", None),
+        max_register_per_ip=getattr(args, "max_register_per_ip", 3),
+        trust_proxy=bool(getattr(args, "trust_proxy", False)),
         cors_origin=args.cors_origin,
     )
     server = ClaudeHTTPServer((args.host, args.port), context)

@@ -223,6 +223,44 @@ class RateLimiter:
             self._locked_until.pop(key, None)
 
 
+class RegisterIpStore:
+    def __init__(self, data_dir: Path) -> None:
+        self.path = data_dir / "register_ips.json"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+
+    def _load(self) -> dict[str, int]:
+        if not self.path.exists():
+            return {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): int(v) for k, v in data.items() if isinstance(v, int)}
+
+    def _save(self, counts: dict[str, int]) -> None:
+        temp = self.path.with_suffix(".tmp." + uuid.uuid4().hex[:8])
+        temp.write_text(json.dumps(counts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temp.chmod(0o600)
+        temp.replace(self.path)
+
+    def consume(self, client_ip: str, limit: int) -> tuple[bool, int]:
+        if limit <= 0:
+            return True, 0
+        key = (client_ip or "unknown").strip() or "unknown"
+        with self._lock:
+            counts = self._load()
+            current = counts.get(key, 0)
+            if current >= limit:
+                return False, current
+            new_count = current + 1
+            counts[key] = new_count
+            self._save(counts)
+            return True, new_count
+
+
 class UserStore:
     def __init__(self, data_dir: Path) -> None:
         self.users_path = data_dir / "users.json"
@@ -303,13 +341,18 @@ class AuthManager:
     allowed_server_users: list[str] | None = None
     server_password: str | None = None
     server_verifier: object | None = None  # optional callable(username, password) -> (bool, str|None)
+    max_register_per_ip: int = 3
     server_ttl_seconds: int = 24 * 3600
     user_ttl_seconds: int = 7 * 24 * 3600
 
     def __post_init__(self) -> None:
         self.secret = _load_or_create_secret(self.data_dir)
         self.users = UserStore(self.data_dir)
+        self.register_ips = RegisterIpStore(self.data_dir)
         self.limiter = RateLimiter()
+
+    def consume_register_quota(self, client_ip: str) -> tuple[bool, int]:
+        return self.register_ips.consume(client_ip, self.max_register_per_ip)
 
     def verify_server_credentials(self, username: str, password: str, client_ip: str) -> tuple[bool, str | None, int]:
         allowed, retry_after = self.limiter.check(f"srv:{client_ip}")

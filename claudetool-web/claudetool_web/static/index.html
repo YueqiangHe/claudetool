@@ -488,6 +488,75 @@
       gap: 8px;
     }
     .user-bar strong { color: var(--text); }
+    .pending-files {
+      max-width: 900px;
+      margin: 0 auto 8px;
+      display: none;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .file-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .file-chip button {
+      background: none;
+      border: none;
+      color: var(--muted);
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .file-chip button:hover { color: var(--err); }
+    .main { position: relative; }
+    .drop-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 17, 23, 0.82);
+      border: 2px dashed var(--accent);
+      z-index: 40;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--accent);
+      pointer-events: none;
+    }
+    .drop-overlay.active { display: flex; }
+    .file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel-2);
+      font-size: 12.5px;
+    }
+    .file-row-name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+    }
+    .file-row-actions {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-shrink: 0;
+    }
     .mobile-menu-btn { display: none; }
     @media (max-width: 780px) {
       .sidebar {
@@ -528,13 +597,15 @@
       </div>
     </aside>
 
-    <main class="main">
+    <main class="main" id="mainPane">
+      <div class="drop-overlay" id="dropOverlay">松开即可上传文件到当前工作区</div>
       <header class="topbar">
         <button class="btn btn-sm mobile-menu-btn" id="menuToggleBtn">会话</button>
         <label class="field-group">
           <span>工作目录</span>
           <select id="cwdSelect"></select>
           <button class="btn btn-sm" id="newWorkspaceBtn" type="button" title="在你的独立工作区新建项目文件夹">+</button>
+          <button class="btn btn-sm" id="filesBtn" type="button" title="查看、上传或下载当前工作区文件">文件</button>
         </label>
         <label class="field-group">
           <span>模型</span>
@@ -558,8 +629,11 @@
       </section>
 
       <footer class="composer-wrap">
+        <div class="pending-files" id="pendingFilesBar"></div>
         <div class="composer">
-          <textarea id="promptInput" rows="1" placeholder="输入给 Claude Code 的指令…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <input type="file" id="fileInput" multiple style="display:none;" />
+          <button class="btn" id="uploadBtn" type="button" title="上传文件到当前工作区（也支持拖拽或粘贴）">上传文件</button>
+          <textarea id="promptInput" rows="1" placeholder="输入给 Claude Code 的指令，或直接拖入/粘贴文件…（Enter 发送，Shift+Enter 换行）"></textarea>
           <button class="btn btn-primary" id="sendBtn">发送</button>
           <button class="btn btn-danger" id="stopBtn" style="display:none;">停止</button>
         </div>
@@ -657,6 +731,24 @@
     </div>
   </div>
 
+  <!-- Workspace Files Modal -->
+  <div class="modal-backdrop" id="filesModal">
+    <div class="modal" style="max-width:680px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <h3 style="margin:0;">工作区文件管理</h3>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-sm btn-primary" id="modalUploadBtn" type="button">上传文件</button>
+          <button class="btn btn-sm" id="refreshFilesBtn" type="button">刷新</button>
+        </div>
+      </div>
+      <div id="filesCwdLabel" style="font-size:12px;color:var(--muted);font-family:var(--mono);word-break:break-all;"></div>
+      <div id="filesList" style="display:flex;flex-direction:column;gap:6px;max-height:55vh;overflow-y:auto;"></div>
+      <div class="modal-actions">
+        <button class="btn" id="closeFilesModalBtn">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const TOKEN_KEY = "claudetool_web_token";
     const state = {
@@ -670,6 +762,7 @@
       sessions: [],
       currentSessionId: null,
       currentSession: null,
+      pendingFiles: [],
       streaming: false,
       composing: false,
     };
@@ -1159,8 +1252,16 @@
 
     async function sendPrompt() {
       if (state.streaming) return;
-      const prompt = promptInput.value;
-      if (!prompt.trim()) return;
+      const rawPrompt = promptInput.value;
+      const attached = state.pendingFiles.slice();
+      if (!rawPrompt.trim() && attached.length === 0) return;
+
+      let prompt = rawPrompt;
+      if (attached.length > 0) {
+        const fileList = attached.map((f) => f.relative_path).join(", ");
+        const prefix = `[已上传文件到当前工作区: ${fileList}]`;
+        prompt = rawPrompt.trim() ? `${prefix}\n\n${rawPrompt}` : `${prefix}\n\n请查看并分析以上已上传的文件。`;
+      }
 
       if (!state.currentSessionId) {
         const created = await createNewSession();
@@ -1180,6 +1281,8 @@
 
       promptInput.value = "";
       promptInput.style.height = "auto";
+      state.pendingFiles = [];
+      renderPendingFiles();
       emptyStateEl.style.display = "none";
 
       messagesEl.appendChild(buildMessageEl({ role: "user", text: prompt }));
@@ -1436,8 +1539,194 @@ ${authLine}  -H "Content-Type: application/json" \\
       cwdSelect.value = data.workspace.path;
     }
 
+    function formatBytes(bytes) {
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function renderPendingFiles() {
+      const bar = $("pendingFilesBar");
+      bar.innerHTML = "";
+      if (!state.pendingFiles.length) {
+        bar.style.display = "none";
+        return;
+      }
+      bar.style.display = "flex";
+      state.pendingFiles.forEach((file, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "file-chip";
+        const label = document.createElement("span");
+        label.textContent = `${file.relative_path} (${formatBytes(file.size)})`;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.textContent = "×";
+        rm.title = "从待发送列表移除";
+        rm.onclick = () => {
+          state.pendingFiles.splice(idx, 1);
+          renderPendingFiles();
+        };
+        chip.appendChild(label);
+        chip.appendChild(rm);
+        bar.appendChild(chip);
+      });
+    }
+
+    async function uploadFiles(fileList, attachToPrompt = true) {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      const form = new FormData();
+      if (cwdSelect.value) form.append("cwd", cwdSelect.value);
+      for (const f of files) {
+        form.append("file", f, f.name || "pasted-file");
+      }
+      $("uploadBtn").disabled = true;
+      const prevText = $("uploadBtn").textContent;
+      $("uploadBtn").textContent = "上传中…";
+      try {
+        const res = await apiFetch("/api/files/upload", {
+          method: "POST",
+          body: form,
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          alert(data.error || "上传失败");
+          return;
+        }
+        if (attachToPrompt) {
+          for (const item of (data.files || [])) {
+            if (!state.pendingFiles.some((p) => p.relative_path === item.relative_path)) {
+              state.pendingFiles.push(item);
+            }
+          }
+          renderPendingFiles();
+        }
+        if ($("filesModal").classList.contains("open")) {
+          await refreshFilesModal();
+        }
+      } catch (err) {
+        if (err.message !== "未授权") alert("上传失败：" + err.message);
+      } finally {
+        $("uploadBtn").disabled = false;
+        $("uploadBtn").textContent = prevText;
+        $("fileInput").value = "";
+      }
+    }
+
+    async function refreshFilesModal() {
+      const cwd = cwdSelect.value || "";
+      const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+      const res = await apiFetch(`/api/files${qs}`);
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || "读取工作区文件失败");
+        return;
+      }
+      $("filesCwdLabel").textContent = `当前目录：${data.cwd}`;
+      const listEl = $("filesList");
+      listEl.innerHTML = "";
+      const items = data.files || [];
+      if (!items.length) {
+        listEl.innerHTML = '<div style="color:var(--muted);padding:12px 0;">当前工作区暂无文件，可点击右上角「上传文件」或直接将文件拖入对话窗口。</div>';
+        return;
+      }
+      for (const item of items) {
+        const row = document.createElement("div");
+        row.className = "file-row";
+        const name = document.createElement("div");
+        name.className = "file-row-name";
+        name.textContent = item.kind === "dir" ? `📁 ${item.relative_path}/` : `📄 ${item.relative_path}`;
+        const actions = document.createElement("div");
+        actions.className = "file-row-actions";
+        if (item.kind === "file") {
+          const sizeSpan = document.createElement("span");
+          sizeSpan.style.color = "var(--muted)";
+          sizeSpan.textContent = formatBytes(item.size || 0);
+          const useBtn = document.createElement("button");
+          useBtn.className = "btn btn-sm";
+          useBtn.type = "button";
+          useBtn.textContent = "引用";
+          useBtn.onclick = () => {
+            if (!state.pendingFiles.some((p) => p.relative_path === item.relative_path)) {
+              state.pendingFiles.push(item);
+              renderPendingFiles();
+            }
+            $("filesModal").classList.remove("open");
+            promptInput.focus();
+          };
+          const dlLink = document.createElement("a");
+          dlLink.className = "btn btn-sm";
+          dlLink.style.textDecoration = "none";
+          dlLink.textContent = "下载";
+          const dlQs = new URLSearchParams({ cwd: data.cwd, path: item.relative_path });
+          if (state.token) dlQs.set("token", state.token);
+          dlLink.href = `/api/files/download?${dlQs.toString()}`;
+          dlLink.download = item.name;
+          const delBtn = document.createElement("button");
+          delBtn.className = "btn btn-sm btn-danger";
+          delBtn.type = "button";
+          delBtn.textContent = "删除";
+          delBtn.onclick = async () => {
+            if (!confirm(`确定删除 ${item.relative_path} 吗？`)) return;
+            const dQs = new URLSearchParams({ cwd: data.cwd, path: item.relative_path });
+            const dRes = await apiFetch(`/api/files?${dQs.toString()}`, { method: "DELETE" });
+            if (dRes.ok) await refreshFilesModal();
+          };
+          actions.appendChild(sizeSpan);
+          actions.appendChild(useBtn);
+          actions.appendChild(dlLink);
+          actions.appendChild(delBtn);
+        }
+        row.appendChild(name);
+        row.appendChild(actions);
+        listEl.appendChild(row);
+      }
+    }
+
     $("newSessionBtn").onclick = createNewSession;
     $("newWorkspaceBtn").onclick = createWorkspaceDir;
+    $("filesBtn").onclick = async () => {
+      $("filesModal").classList.add("open");
+      await refreshFilesModal();
+    };
+    $("refreshFilesBtn").onclick = refreshFilesModal;
+    $("closeFilesModalBtn").onclick = () => $("filesModal").classList.remove("open");
+    $("modalUploadBtn").onclick = () => $("fileInput").click();
+    $("uploadBtn").onclick = () => $("fileInput").click();
+    $("fileInput").onchange = (e) => uploadFiles(e.target.files, true);
+
+    let dragDepth = 0;
+    const mainPane = $("mainPane");
+    mainPane.addEventListener("dragenter", (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
+        e.preventDefault();
+        dragDepth++;
+        $("dropOverlay").classList.add("active");
+      }
+    });
+    mainPane.addEventListener("dragover", (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
+        e.preventDefault();
+      }
+    });
+    mainPane.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) $("dropOverlay").classList.remove("active");
+    });
+    mainPane.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      $("dropOverlay").classList.remove("active");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        uploadFiles(e.dataTransfer.files, true);
+      }
+    });
+    promptInput.addEventListener("paste", (e) => {
+      if (e.clipboardData && e.clipboardData.files && e.clipboardData.files.length) {
+        e.preventDefault();
+        uploadFiles(e.clipboardData.files, true);
+      }
+    });
     $("sendBtn").onclick = sendPrompt;
     $("stopBtn").onclick = stopGeneration;
     $("menuToggleBtn").onclick = () => $("sidebar").classList.toggle("open");

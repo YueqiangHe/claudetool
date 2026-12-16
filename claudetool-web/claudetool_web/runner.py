@@ -179,6 +179,114 @@ class WebConfig:
                 continue
         return entries
 
+    @staticmethod
+    def safe_workspace_target(base: Path, raw_rel: str) -> tuple[Path, str]:
+        if not isinstance(raw_rel, str):
+            raise ValueError("文件名无效")
+        cleaned = raw_rel.strip().replace("\\", "/")
+        if not cleaned or "\0" in cleaned or cleaned.startswith("/"):
+            raise ValueError("文件路径不能以 / 开头或包含空字符")
+        parts = [p for p in cleaned.split("/") if p != ""]
+        if not parts or any(p in (".", "..") for p in parts):
+            raise ValueError("文件路径不能包含 . 或 ..")
+        if any(p == ".git" for p in parts):
+            raise PermissionError("不允许操作 .git 目录")
+        cur = base
+        for part in parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+                raise PermissionError(f"父路径不是安全目录：{part}")
+        target = cur / parts[-1]
+        if target.is_symlink():
+            raise PermissionError("不允许操作符号链接文件")
+        resolved_base = base.resolve()
+        resolved_target = (cur.resolve() / parts[-1]) if cur.exists() else (resolved_base.joinpath(*parts))
+        if not resolved_target.is_relative_to(resolved_base) or resolved_target == resolved_base:
+            raise PermissionError("目标路径超出工作区范围")
+        return target, "/".join(parts)
+
+    def save_uploaded_file(
+        self,
+        base: Path,
+        raw_name: str,
+        data: bytes,
+        *,
+        overwrite: bool = True,
+    ) -> dict[str, object]:
+        target, rel = self.safe_workspace_target(base, raw_name)
+        if not overwrite and target.exists():
+            raise FileExistsError(f"文件已存在：{rel}")
+        if target.exists() and target.is_dir():
+            raise ValueError(f"目标路径已存在同名目录：{rel}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.parent / (".claudetool-upload-" + uuid.uuid4().hex[:8])
+        try:
+            temp.write_bytes(data)
+            os.replace(temp, target)
+        finally:
+            if temp.is_symlink() or temp.exists():
+                temp.unlink()
+        return {
+            "name": target.name,
+            "relative_path": rel,
+            "path": str(target),
+            "size": len(data),
+        }
+
+    def list_workspace_files(self, base: Path, *, max_items: int = 300) -> list[dict[str, object]]:
+        skip_names = {".git", "__pycache__", "node_modules", ".venv", "venv", ".claudetool"}
+        items: list[dict[str, object]] = []
+        resolved_base = base.resolve()
+
+        def walk(directory: Path) -> None:
+            if len(items) >= max_items:
+                return
+            try:
+                children = sorted(directory.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            except OSError:
+                return
+            for child in children:
+                if len(items) >= max_items:
+                    break
+                if child.name in skip_names or child.name.startswith(".claudetool-"):
+                    continue
+                if child.is_symlink():
+                    continue
+                try:
+                    st = child.lstat()
+                except OSError:
+                    continue
+                rel = child.relative_to(resolved_base).as_posix()
+                if child.is_dir():
+                    items.append({
+                        "name": child.name,
+                        "relative_path": rel,
+                        "kind": "dir",
+                        "size": 0,
+                        "mtime": int(st.st_mtime),
+                    })
+                    walk(child)
+                elif child.is_file():
+                    items.append({
+                        "name": child.name,
+                        "relative_path": rel,
+                        "kind": "file",
+                        "size": int(st.st_size),
+                        "mtime": int(st.st_mtime),
+                    })
+
+        walk(resolved_base)
+        return items
+
+    def delete_workspace_file(self, base: Path, raw_rel: str) -> bool:
+        target, _ = self.safe_workspace_target(base, raw_rel)
+        if not target.exists():
+            return False
+        if target.is_dir():
+            raise ValueError("暂不支持通过此接口删除目录")
+        target.unlink()
+        return True
+
 
 class SessionStore:
     def __init__(self, data_dir: Path, default_cwd: Path) -> None:

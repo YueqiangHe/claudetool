@@ -32,6 +32,8 @@ claudetool-web
 - `--host` / `--port`：监听地址与端口（默认 `0.0.0.0:8765`）。
 - `--server-user`：限制允许验证服务器登录的系统用户名，可重复指定（例如 `--server-user root`）。
 - `--server-password`：可选，指定固定服务器验证密码（不传时调用 Linux PAM 校验真实系统密码）。
+- `--max-register-per-ip`：同一 IP 最多允许发起的注册请求数，默认 `3`（持久化保存，重启后依然生效）。
+- `--trust-proxy`：仅当部署在 Nginx/Caddy 等反向代理后方时开启，允许读取 `X-Forwarded-For` 识别真实客户端 IP。
 - `--token` / `--random-token`：切换为 API Token 模式（适合纯脚本/第三方客户端调用，支持 `CLAUDETOOL_WEB_TOKEN` 环境变量）。
 - `--no-auth`：关闭所有认证（仅限受信内网或本地调试）。
 - `--claude-command`：服务器上的 Claude Code 启动命令，默认 `claude`（支持自动回退到 `bash -lic` 加载 nvm/alias）。
@@ -46,7 +48,8 @@ claudetool-web
 - `GET /`：自托管网页对话界面（无外部 CDN 依赖）。
 - `GET /api/health`、`GET /api/auth/status`：健康检查与当前登录态查询。
 - `POST /api/auth/server-login`、`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`：服务器验证与个人账号注册/登录/退出接口（基于 `HttpOnly` 签名 Cookie）。
-- `GET /api/workspaces`：查看允许的工作区目录。
+- `GET /api/workspaces`、`POST /api/workspaces`：查看与新建当前账号工作区目录。
+- `GET /api/files`、`POST /api/files/upload`、`GET /api/files/download`、`DELETE /api/files`：工作区文件列表、多文件上传（支持网页按钮、拖拽、粘贴与 `multipart/form-data`）、文件下载与删除（单次上传上限 50 MB）。
 - `GET / POST /api/sessions`、`GET / PATCH / DELETE /api/sessions/<id>`：按账号隔离的会话管理与历史持久化。
 - `POST /api/sessions/<id>/chat`：在指定会话发送消息（自动使用 `--resume` 延续 Claude 上下文；支持 `stream: true` SSE 流式或 `stream: false` JSON 返回）。
 - `POST /api/sessions/<id>/stop`：中止当前正在生成的 Claude Code 进程。
