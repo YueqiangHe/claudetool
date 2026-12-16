@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hmac
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import json
@@ -11,10 +13,12 @@ from pathlib import Path
 import queue
 import secrets
 import socket
+import ssl
 import sys
 import time
 from urllib.parse import parse_qs, unquote, urlparse
 
+from claudetool_web.auth import AuthManager
 from claudetool_web.runner import (
     PERMISSION_MODES,
     ClaudeRunner,
@@ -24,6 +28,8 @@ from claudetool_web.runner import (
 
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+SERVER_COOKIE_NAME = "ct_srv"
+USER_COOKIE_NAME = "ct_usr"
 
 
 def say(message: str) -> None:
@@ -43,12 +49,28 @@ class WebAppContext:
         config: WebConfig,
         *,
         auth_token: str | None = None,
+        auth_mode: str | None = None,
+        allowed_server_users: list[str] | None = None,
+        server_password: str | None = None,
+        server_verifier: object | None = None,
         cors_origin: str | None = None,
     ) -> None:
         self.config = config
         self.store = SessionStore(config.data_dir, config.default_cwd)
         self.runner = ClaudeRunner(config, self.store)
+        if auth_mode is None:
+            resolved_mode = "token" if auth_token else "accounts"
+        else:
+            resolved_mode = auth_mode
         self.auth_token = auth_token
+        self.auth = AuthManager(
+            config.data_dir,
+            auth_mode=resolved_mode,
+            bearer_token=auth_token,
+            allowed_server_users=allowed_server_users,
+            server_password=server_password,
+            server_verifier=server_verifier,
+        )
         self.cors_origin = cors_origin
         self.index_html = load_index_html()
 
@@ -99,13 +121,40 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: ClaudeHTTPServer
 
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.settimeout(30.0)
+        except OSError:
+            pass
+
     def log_message(self, format: str, *args: object) -> None:
-        # Keep stderr clean in tests or quiet runs unless verbose logging is added later
         return
 
     @property
     def ctx(self) -> WebAppContext:
         return self.server.context
+
+    def _client_ip(self) -> str:
+        forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+        return str(self.client_address[0]) if self.client_address else "unknown"
+
+    def _cookies(self) -> dict[str, str]:
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return {}
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            return {}
+        return {k: m.value for k, m in jar.items()}
+
+    def _cookie_header(self, name: str, value: str, *, max_age: int) -> str:
+        parts = [f"{name}={value}", "Path=/", "HttpOnly", "SameSite=Lax", f"Max-Age={max_age}"]
+        return "; ".join(parts)
 
     def _add_common_headers(self) -> None:
         origin = self.ctx.cors_origin
@@ -113,11 +162,21 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Credentials", "true")
 
-    def _send_json(self, status: int, payload: object) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: object,
+        *,
+        cookies: list[str] | None = None,
+    ) -> None:
         body = _json_dumps(payload)
         self.send_response(status)
         self._add_common_headers()
+        if cookies:
+            for c in cookies:
+                self.send_header("Set-Cookie", c)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -153,27 +212,78 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             raise ValueError("请求体必须是 JSON 对象")
         return parsed
 
-    def _is_authorized(self, query: dict[str, list[str]]) -> bool:
-        expected = self.ctx.auth_token
-        if not expected:
-            return True
-        candidate = ""
+    def _token_from_request(self, query: dict[str, list[str]]) -> str:
         auth_header = self.headers.get("Authorization", "")
         if auth_header.lower().startswith("bearer "):
-            candidate = auth_header[7:].strip()
-        elif self.headers.get("X-API-Key"):
-            candidate = self.headers.get("X-API-Key", "").strip()
-        elif "token" in query and query["token"]:
-            candidate = query["token"][0].strip()
-        if not candidate:
-            return False
-        return hmac.compare_digest(candidate, expected)
+            return auth_header[7:].strip()
+        if self.headers.get("X-API-Key"):
+            return self.headers.get("X-API-Key", "").strip()
+        if "token" in query and query["token"]:
+            return query["token"][0].strip()
+        return ""
 
-    def _require_auth(self, query: dict[str, list[str]]) -> bool:
-        if self._is_authorized(query):
-            return True
-        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "未授权：请提供有效的访问 Token"})
-        return False
+    def _auth_state(self) -> dict[str, object]:
+        mode = self.ctx.auth.auth_mode
+        if mode == "none":
+            return {
+                "auth_mode": "none",
+                "server_verified": True,
+                "server_user": None,
+                "logged_in": True,
+                "username": None,
+                "has_users": False,
+                "default_server_user": getpass.getuser(),
+            }
+        if mode == "token":
+            return {
+                "auth_mode": "token",
+                "server_verified": True,
+                "server_user": None,
+                "logged_in": False,
+                "username": None,
+                "has_users": False,
+                "default_server_user": getpass.getuser(),
+            }
+        cookies = self._cookies()
+        srv_user = self.ctx.auth.verify_server_cookie_token(cookies.get(SERVER_COOKIE_NAME))
+        web_user = self.ctx.auth.verify_user_cookie_token(cookies.get(USER_COOKIE_NAME))
+        return {
+            "auth_mode": "accounts",
+            "server_verified": bool(srv_user),
+            "server_user": srv_user,
+            "logged_in": bool(srv_user and web_user),
+            "username": web_user if srv_user else None,
+            "has_users": self.ctx.auth.users.has_users(),
+            "default_server_user": getpass.getuser(),
+        }
+
+    def _resolve_owner(self, query: dict[str, list[str]]) -> str | None:
+        mode = self.ctx.auth.auth_mode
+        if mode == "none":
+            return "_default"
+        if mode == "token":
+            expected = self.ctx.auth_token or ""
+            candidate = self._token_from_request(query)
+            if expected and candidate and hmac.compare_digest(candidate, expected):
+                return "_default"
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "未授权：请提供有效的访问 Token"})
+            return None
+
+        # mode == "accounts"
+        cookies = self._cookies()
+        srv_user = self.ctx.auth.verify_server_cookie_token(cookies.get(SERVER_COOKIE_NAME))
+        web_user = self.ctx.auth.verify_user_cookie_token(cookies.get(USER_COOKIE_NAME))
+        if srv_user and web_user:
+            return web_user
+        self._send_json(
+            HTTPStatus.UNAUTHORIZED,
+            {
+                "error": "请先登录服务器并登录个人账号",
+                "server_verified": bool(srv_user),
+                "logged_in": False,
+            },
+        )
+        return None
 
     def _wants_stream(self, body: dict, *, default: bool) -> bool:
         if "stream" in body and body["stream"] is not None:
@@ -198,13 +308,20 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             self._send_html(self.ctx.index_html)
             return
 
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         if path == "/api/health":
             probe = self.ctx.runner.inspect_claude()
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "status": "ok",
-                    "auth_required": bool(self.ctx.auth_token),
+                    "auth_mode": self.ctx.auth.auth_mode,
+                    "auth_required": self.ctx.auth.auth_mode != "none",
                     "claude_available": bool(probe.get("available")),
                     "claude_version": probe.get("version"),
                     "default_cwd": str(self.ctx.config.default_cwd),
@@ -212,7 +329,12 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if not self._require_auth(query):
+        if path == "/api/auth/status":
+            self._send_json(HTTPStatus.OK, self._auth_state())
+            return
+
+        owner = self._resolve_owner(query)
+        if owner is None:
             return
 
         if path == "/api/config":
@@ -220,6 +342,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.OK,
                 {
+                    "auth": self._auth_state(),
                     "default_cwd": str(self.ctx.config.default_cwd),
                     "workspace_roots": [str(p) for p in self.ctx.config.workspace_roots],
                     "allow_any_cwd": self.ctx.config.allow_any_cwd,
@@ -245,7 +368,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sessions":
-            sessions = self.ctx.store.list_sessions()
+            sessions = self.ctx.store.list_sessions(owner=owner)
             active = set(self.ctx.runner.active_session_ids())
             for item in sessions:
                 item["is_running"] = item["id"] in active
@@ -258,7 +381,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
                 return
             try:
-                session = self.ctx.store.get_session(rest)
+                session = self.ctx.store.get_session(rest, owner=owner)
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -276,9 +399,6 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
 
-        if not self._require_auth(query):
-            return
-
         try:
             body = self._read_json_body()
         except OverflowError as exc:
@@ -286,6 +406,23 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             return
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if path == "/api/auth/server-login":
+            self._handle_server_login(body)
+            return
+        if path == "/api/auth/register":
+            self._handle_user_register(body)
+            return
+        if path == "/api/auth/login":
+            self._handle_user_login(body)
+            return
+        if path == "/api/auth/logout":
+            self._handle_logout(body)
+            return
+
+        owner = self._resolve_owner(query)
+        if owner is None:
             return
 
         if path == "/api/sessions":
@@ -297,6 +434,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
                     model=body.get("model"),
                     permission_mode=body.get("permission_mode"),
                     system_prompt=body.get("system_prompt"),
+                    owner=owner,
                 )
             except PermissionError as exc:
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
@@ -309,21 +447,21 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/chat":
-            self._handle_direct_chat(body)
+            self._handle_direct_chat(body, owner=owner)
             return
 
         if path == "/v1/chat/completions":
-            self._handle_openai_chat(body)
+            self._handle_openai_chat(body, owner=owner)
             return
 
         if path.startswith("/api/sessions/"):
             parts = [unquote(p) for p in path[len("/api/sessions/"):].strip("/").split("/") if p]
             if len(parts) == 2 and parts[1] == "chat":
-                self._handle_session_chat(parts[0], body)
+                self._handle_session_chat(parts[0], body, owner=owner)
                 return
             if len(parts) == 2 and parts[1] == "stop":
                 try:
-                    if self.ctx.store.get_session(parts[0]) is None:
+                    if self.ctx.store.get_session(parts[0], owner=owner) is None:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "会话不存在"})
                         return
                 except ValueError as exc:
@@ -335,11 +473,106 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
 
+    def _handle_server_login(self, body: dict) -> None:
+        if self.ctx.auth.auth_mode != "accounts":
+            self._send_json(HTTPStatus.OK, {"ok": True, "auth_mode": self.ctx.auth.auth_mode})
+            return
+        username = body.get("username")
+        password = body.get("password")
+        if not isinstance(username, str) or not isinstance(password, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请提供服务器用户名和密码"})
+            return
+        ok, err, status = self.ctx.auth.verify_server_credentials(username, password, self._client_ip())
+        if not ok:
+            self._send_json(status, {"error": err or "服务器登录失败"})
+            return
+        cleaned = username.strip()
+        tok = self.ctx.auth.issue_server_cookie_token(cleaned)
+        cookie = self._cookie_header(SERVER_COOKIE_NAME, tok, max_age=self.ctx.auth.server_ttl_seconds)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "server_user": cleaned,
+                "has_users": self.ctx.auth.users.has_users(),
+            },
+            cookies=[cookie],
+        )
+
+    def _require_server_gate(self) -> str | None:
+        cookies = self._cookies()
+        srv_user = self.ctx.auth.verify_server_cookie_token(cookies.get(SERVER_COOKIE_NAME))
+        if not srv_user:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "请先验证服务器账号密码"})
+            return None
+        return srv_user
+
+    def _handle_user_register(self, body: dict) -> None:
+        if self.ctx.auth.auth_mode != "accounts":
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "当前模式不支持账号注册"})
+            return
+        if not self._require_server_gate():
+            return
+        username = body.get("username")
+        password = body.get("password")
+        if not isinstance(username, str) or not isinstance(password, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请提供账号名和密码"})
+            return
+        try:
+            user = self.ctx.auth.users.register(username, password)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        tok = self.ctx.auth.issue_user_cookie_token(user["username"])
+        cookie = self._cookie_header(USER_COOKIE_NAME, tok, max_age=self.ctx.auth.user_ttl_seconds)
+        self._send_json(
+            HTTPStatus.CREATED,
+            {"ok": True, "username": user["username"]},
+            cookies=[cookie],
+        )
+
+    def _handle_user_login(self, body: dict) -> None:
+        if self.ctx.auth.auth_mode != "accounts":
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "当前模式不支持账号登录"})
+            return
+        if not self._require_server_gate():
+            return
+        client_key = f"usr:{self._client_ip()}"
+        allowed, retry_after = self.ctx.auth.limiter.check(client_key)
+        if not allowed:
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": f"尝试次数过多，请 {retry_after} 秒后再试"})
+            return
+        username = body.get("username")
+        password = body.get("password")
+        if not isinstance(username, str) or not isinstance(password, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请提供账号名和密码"})
+            return
+        user = self.ctx.auth.users.authenticate(username, password)
+        if not user:
+            self.ctx.auth.limiter.record_failure(client_key)
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "账号或密码错误"})
+            return
+        self.ctx.auth.limiter.reset(client_key)
+        tok = self.ctx.auth.issue_user_cookie_token(user["username"])
+        cookie = self._cookie_header(USER_COOKIE_NAME, tok, max_age=self.ctx.auth.user_ttl_seconds)
+        self._send_json(
+            HTTPStatus.OK,
+            {"ok": True, "username": user["username"]},
+            cookies=[cookie],
+        )
+
+    def _handle_logout(self, body: dict) -> None:
+        cookies = [self._cookie_header(USER_COOKIE_NAME, "", max_age=0)]
+        if body.get("full"):
+            cookies.append(self._cookie_header(SERVER_COOKIE_NAME, "", max_age=0))
+        self._send_json(HTTPStatus.OK, {"ok": True}, cookies=cookies)
+
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
-        if not self._require_auth(query):
+        owner = self._resolve_owner(query)
+        if owner is None:
             return
         if not path.startswith("/api/sessions/"):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
@@ -356,6 +589,9 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
+        if self.ctx.store.get_session(session_id, owner=owner) is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "会话不存在"})
+            return
         if self.ctx.runner.is_running(session_id):
             self._send_json(HTTPStatus.CONFLICT, {"error": "会话正在运行中，请先停止再修改"})
             return
@@ -368,6 +604,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
                 model=body.get("model") if "model" in body else None,
                 permission_mode=body.get("permission_mode") if "permission_mode" in body else None,
                 system_prompt=body.get("system_prompt") if "system_prompt" in body else None,
+                owner=owner,
             )
         except PermissionError as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
@@ -385,7 +622,8 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
-        if not self._require_auth(query):
+        owner = self._resolve_owner(query)
+        if owner is None:
             return
         if not path.startswith("/api/sessions/"):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
@@ -394,26 +632,30 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         if not session_id or "/" in session_id:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
             return
+        try:
+            existing = self.ctx.store.get_session(session_id, owner=owner)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        if existing is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "会话不存在"})
+            return
         if self.ctx.runner.is_running(session_id):
             if query.get("force") == ["1"]:
                 self.ctx.runner.stop_session(session_id)
             else:
                 self._send_json(HTTPStatus.CONFLICT, {"error": "会话正在运行中，请先停止再删除"})
                 return
-        try:
-            deleted = self.ctx.store.delete_session(session_id)
-        except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-            return
+        deleted = self.ctx.store.delete_session(session_id, owner=owner)
         if not deleted:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "会话不存在"})
             return
         self._send_json(HTTPStatus.OK, {"deleted": True, "session_id": session_id})
 
-    def _handle_direct_chat(self, body: dict) -> None:
+    def _handle_direct_chat(self, body: dict, *, owner: str) -> None:
         session_id = body.get("session_id")
         if session_id:
-            self._handle_session_chat(str(session_id), body, default_stream=False)
+            self._handle_session_chat(str(session_id), body, owner=owner, default_stream=False)
             return
         try:
             cwd = self.ctx.config.resolve_cwd(body.get("cwd"))
@@ -423,6 +665,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
                 model=body.get("model"),
                 permission_mode=body.get("permission_mode"),
                 system_prompt=body.get("system_prompt"),
+                owner=owner,
             )
         except PermissionError as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
@@ -430,13 +673,14 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
-        self._handle_session_chat(session["id"], body, default_stream=False)
+        self._handle_session_chat(session["id"], body, owner=owner, default_stream=False)
 
     def _handle_session_chat(
         self,
         session_id: str,
         body: dict,
         *,
+        owner: str,
         default_stream: bool = True,
     ) -> None:
         prompt = body.get("prompt")
@@ -466,6 +710,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             events = self.ctx.runner.start_run(
                 session_id,
                 prompt,
+                owner=owner,
                 model=body.get("model"),
                 permission_mode=body.get("permission_mode"),
                 allowed_tools=allowed_tools,
@@ -505,6 +750,10 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         self._send_json(status, done_payload)
 
     def _stream_sse(self, events: queue.Queue[tuple[str, dict] | None]) -> None:
+        try:
+            self.connection.settimeout(None)
+        except OSError:
+            pass
         self.send_response(HTTPStatus.OK)
         self._add_common_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -532,7 +781,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
-    def _handle_openai_chat(self, body: dict) -> None:
+    def _handle_openai_chat(self, body: dict, *, owner: str) -> None:
         try:
             prompt, system_prompt = _extract_openai_prompt(body.get("messages"))
             cwd = self.ctx.config.resolve_cwd(body.get("cwd"))
@@ -546,7 +795,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         session_id = body.get("session_id")
         if session_id:
             try:
-                if self.ctx.store.get_session(str(session_id)) is None:
+                if self.ctx.store.get_session(str(session_id), owner=owner) is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": "会话不存在"}})
                     return
             except ValueError as exc:
@@ -557,6 +806,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
                 cwd=cwd,
                 model=body.get("model"),
                 system_prompt=system_prompt,
+                owner=owner,
             )
             session_id = session["id"]
 
@@ -567,6 +817,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             events = self.ctx.runner.start_run(
                 str(session_id),
                 prompt,
+                owner=owner,
                 model=body.get("model"),
                 permission_mode=body.get("permission_mode"),
             )
@@ -581,6 +832,10 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         created = int(time.time())
 
         if stream:
+            try:
+                self.connection.settimeout(None)
+            except OSError:
+                pass
             self.send_response(HTTPStatus.OK)
             self._add_common_headers()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -687,6 +942,12 @@ class ClaudeHTTPServer(ThreadingHTTPServer):
         self.context = context
         super().__init__(server_address, ClaudeWebHandler)
 
+    def handle_error(self, request: object, client_address: object) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError, ssl.SSLError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -696,9 +957,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--host", default="0.0.0.0", help="监听地址，默认 0.0.0.0")
     p.add_argument("--port", type=int, default=8765, help="监听端口，默认 8765")
-    p.add_argument("--token", default=os.environ.get("CLAUDETOOL_WEB_TOKEN"), help="可选：设置访问密码/Token（默认免密直连）")
-    p.add_argument("--random-token", action="store_true", help="启动时自动生成随机访问 Token")
-    p.add_argument("--no-auth", action="store_true", help="强制关闭 Token 认证（可覆盖环境变量）")
+    p.add_argument("--token", default=os.environ.get("CLAUDETOOL_WEB_TOKEN"), help="可选：使用固定 API Token 模式代替账号登录")
+    p.add_argument("--random-token", action="store_true", help="启动时生成随机 API Token 并启用 Token 模式")
+    p.add_argument("--no-auth", action="store_true", help="关闭所有认证（仅限受信内网或本地调试）")
+    p.add_argument("--server-user", action="append", default=[], help="允许验证服务器登录的系统用户名，可重复，默认不限制")
+    p.add_argument("--server-password", help="可选：自定义服务器登录密码（不传则通过 Linux PAM 校验真实系统密码）")
     p.add_argument(
         "--claude-command",
         default=os.environ.get("CLAUDETOOL_CLAUDE_COMMAND", "claude"),
@@ -711,7 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--data-dir",
         type=Path,
         default=Path("~/.cache/claudetool/web"),
-        help="会话数据持久化目录，默认 ~/.cache/claudetool/web",
+        help="会话与账号数据持久化目录，默认 ~/.cache/claudetool/web",
     )
     p.add_argument("--model", help="默认模型名称（透传给 --model）")
     p.add_argument("--permission-mode", choices=PERMISSION_MODES, help="默认权限模式（透传给 --permission-mode）")
@@ -744,17 +1007,26 @@ def create_server_from_args(args: argparse.Namespace, extra_args: list[str] | No
         use_login_shell=args.login_shell,
         extra_args=list(extra_args or []),
     )
-    token: str | None
+    token: str | None = None
     if args.no_auth:
-        token = None
+        auth_mode = "none"
     elif args.token:
+        auth_mode = "token"
         token = args.token
     elif getattr(args, "random_token", False):
+        auth_mode = "token"
         token = secrets.token_urlsafe(24)
     else:
-        token = None
+        auth_mode = "accounts"
 
-    context = WebAppContext(config, auth_token=token, cors_origin=args.cors_origin)
+    context = WebAppContext(
+        config,
+        auth_token=token,
+        auth_mode=auth_mode,
+        allowed_server_users=list(getattr(args, "server_user", []) or []) or None,
+        server_password=getattr(args, "server_password", None),
+        cors_origin=args.cors_origin,
+    )
     server = ClaudeHTTPServer((args.host, args.port), context)
     return server, token
 
@@ -803,15 +1075,20 @@ def main(argv: list[str] | None = None) -> int:
     else:
         urls = [f"http://{bind_host}:{bind_port}/"]
 
-    if token:
+    mode = server.context.auth.auth_mode
+    if mode == "accounts":
+        say("认证模式：服务器登录校验 + 网页个人账号（多用户会话隔离）")
+        for url in urls:
+            say(f"  -> {url}")
+        say("打开网页后：第 1 步输入服务器账号密码（如 root），第 2 步注册或登录个人账号即可查看历史对话。")
+    elif mode == "token" and token:
         say(f"访问 Token：{token}")
         for url in urls:
             say(f"快捷登录链接：{url}#token={token}")
     else:
-        say("当前为免密直连模式，直接在浏览器打开以下网址即可使用：")
+        say("警告：已关闭所有认证（--no-auth），请勿直接暴露在公网！")
         for url in urls:
             say(f"  -> {url}")
-        say("提示：如需设置访问密码，可在启动时加上 --token 你的密码")
 
     try:
         server.serve_forever()

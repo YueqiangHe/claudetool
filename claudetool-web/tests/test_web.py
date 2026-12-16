@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from http.cookiejar import CookieJar
 import http.client
 import json
 from pathlib import Path
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,8 +15,9 @@ import threading
 import time
 import unittest
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
+from claudetool_web.auth import verify_pam_password
 from claudetool_web.server import create_server_from_args
 
 
@@ -365,13 +368,13 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("--port", res.stdout)
 
-    def test_default_no_token_allows_direct_access(self) -> None:
+    def test_no_auth_allows_direct_access(self) -> None:
         args = argparse.Namespace(
             host="127.0.0.1",
             port=0,
             token=None,
             random_token=False,
-            no_auth=False,
+            no_auth=True,
             claude_command=shlex.join([sys.executable, str(self.fake_claude)]),
             cwd=self.workspace,
             workspace_root=[self.workspace],
@@ -393,6 +396,7 @@ class WebApiTests(unittest.TestCase):
             with urlopen(f"http://127.0.0.1:{open_port}/api/health", timeout=5) as resp:
                 health = json.loads(resp.read().decode("utf-8"))
                 self.assertFalse(health["auth_required"])
+                self.assertEqual(health["auth_mode"], "none")
             req = Request(
                 f"http://127.0.0.1:{open_port}/api/chat",
                 data=json.dumps({"prompt": "direct open"}).encode("utf-8"),
@@ -406,6 +410,115 @@ class WebApiTests(unittest.TestCase):
         finally:
             open_server.shutdown()
             open_server.server_close()
+
+    def test_two_step_server_login_accounts_and_history_isolation(self) -> None:
+        args = argparse.Namespace(
+            host="127.0.0.1",
+            port=0,
+            token=None,
+            random_token=False,
+            no_auth=False,
+            server_user=["root"],
+            server_password="srv-root-password",
+            claude_command=shlex.join([sys.executable, str(self.fake_claude)]),
+            cwd=self.workspace,
+            workspace_root=[self.workspace],
+            allow_any_cwd=False,
+            data_dir=self.root / "webdata-accounts",
+            model=None,
+            permission_mode=None,
+            allowed_tools=None,
+            max_turns=None,
+            login_shell="never",
+            cors_origin=None,
+        )
+        srv, tok = create_server_from_args(args)
+        self.assertIsNone(tok)
+        self.assertEqual(srv.context.auth.auth_mode, "accounts")
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        def call_with(opener, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Content-Type": "application/json"} if body is not None else {}
+            req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            try:
+                with opener.open(req, timeout=10) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except HTTPError as err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+        try:
+            alice_opener = build_opener(HTTPCookieProcessor(CookieJar()))
+            # Must verify server first
+            st, _ = call_with(alice_opener, "GET", "/api/sessions")
+            self.assertEqual(st, 401)
+            st, _ = call_with(alice_opener, "POST", "/api/auth/register", {"username": "alice", "password": "pw1234"})
+            self.assertEqual(st, 403)
+
+            # Wrong server password triggers rate limit after 5 attempts
+            for _ in range(5):
+                st, _ = call_with(alice_opener, "POST", "/api/auth/server-login", {"username": "root", "password": "bad"})
+                self.assertEqual(st, 401)
+            st, rate_err = call_with(alice_opener, "POST", "/api/auth/server-login", {"username": "root", "password": "srv-root-password"})
+            self.assertEqual(st, 429)
+            self.assertIn("再试", rate_err["error"])
+            srv.context.auth.limiter.reset("srv:127.0.0.1")
+
+            # Correct server password unlocks Step 2
+            st, s_res = call_with(alice_opener, "POST", "/api/auth/server-login", {"username": "root", "password": "srv-root-password"})
+            self.assertEqual(st, 200)
+            self.assertTrue(s_res["server_verified"] if "server_verified" in s_res else s_res["ok"])
+
+            # Register alice & chat
+            st, r_res = call_with(alice_opener, "POST", "/api/auth/register", {"username": "alice", "password": "alice-pw"})
+            self.assertEqual(st, 201)
+            self.assertEqual(r_res["username"], "alice")
+
+            st, chat_res = call_with(alice_opener, "POST", "/api/chat", {"prompt": "alice secret prompt"})
+            self.assertEqual(st, 200)
+            alice_sid = chat_res["session_id"]
+
+            # Logout user only, register bob -> bob must not see alice's sessions
+            st, _ = call_with(alice_opener, "POST", "/api/auth/logout", {"full": False})
+            self.assertEqual(st, 200)
+            st, _ = call_with(alice_opener, "POST", "/api/auth/register", {"username": "bob", "password": "bob-pw"})
+            self.assertEqual(st, 201)
+            st, bob_list = call_with(alice_opener, "GET", "/api/sessions")
+            self.assertEqual(st, 200)
+            self.assertEqual(bob_list["sessions"], [])
+            st, _ = call_with(alice_opener, "GET", f"/api/sessions/{alice_sid}")
+            self.assertEqual(st, 404)
+
+            # Full lock & fresh browser login back into alice restores her history
+            fresh_opener = build_opener(HTTPCookieProcessor(CookieJar()))
+            st, _ = call_with(fresh_opener, "POST", "/api/auth/server-login", {"username": "root", "password": "srv-root-password"})
+            self.assertEqual(st, 200)
+            st, _ = call_with(fresh_opener, "POST", "/api/auth/login", {"username": "alice", "password": "alice-pw"})
+            self.assertEqual(st, 200)
+            st, alice_list = call_with(fresh_opener, "GET", "/api/sessions")
+            self.assertEqual(st, 200)
+            self.assertEqual(len(alice_list["sessions"]), 1)
+            self.assertEqual(alice_list["sessions"][0]["id"], alice_sid)
+            st, alice_detail = call_with(fresh_opener, "GET", f"/api/sessions/{alice_sid}")
+            self.assertEqual(st, 200)
+            self.assertEqual(alice_detail["session"]["messages"][0]["text"], "alice secret prompt")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_pam_ctypes_binding_rejects_unknown_user(self) -> None:
+        ok, err = verify_pam_password("__nonexistent_ct_user__", "wrongpass")
+        self.assertFalse(ok)
+        self.assertTrue(err)
+
+    def test_abrupt_client_disconnect_is_handled_quietly(self) -> None:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(b"\x16\x03\x01")
+        status, health = self.request_json("GET", "/api/health", token=None)
+        self.assertEqual(status, 200)
+        self.assertEqual(health["status"], "ok")
 
 
 if __name__ == "__main__":

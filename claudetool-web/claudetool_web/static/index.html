@@ -439,6 +439,55 @@
       justify-content: flex-end;
       gap: 8px;
     }
+    .auth-tabs {
+      display: flex;
+      gap: 6px;
+      background: var(--panel-2);
+      padding: 4px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .auth-tab {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    .auth-tab.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .auth-step-badge {
+      display: inline-block;
+      font-size: 11px;
+      color: var(--accent);
+      background: rgba(217, 119, 87, 0.14);
+      padding: 2px 8px;
+      border-radius: 999px;
+      align-self: flex-start;
+    }
+    .auth-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .user-bar {
+      padding: 8px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .user-bar strong { color: var(--text); }
     .mobile-menu-btn { display: none; }
     @media (max-width: 780px) {
       .sidebar {
@@ -466,6 +515,13 @@
         <button class="btn btn-primary" id="newSessionBtn">+ 新建会话</button>
       </div>
       <div class="session-list" id="sessionList"></div>
+      <div class="user-bar" id="userBar">
+        <span>账号：<strong id="currentUserLabel"></strong></span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm" id="logoutUserBtn" title="切换网页账号">退出</button>
+          <button class="btn btn-sm" id="lockServerBtn" title="退出并锁定服务器">锁屏</button>
+        </div>
+      </div>
       <div class="sidebar-footer">
         <button class="btn btn-sm" id="apiDocsBtn">API 示例</button>
         <button class="btn btn-sm" id="tokenBtn">Token</button>
@@ -516,13 +572,63 @@
 
   <!-- Auth Modal -->
   <div class="modal-backdrop" id="authModal">
-    <div class="modal">
-      <h3>连接服务器认证</h3>
-      <p style="margin:0;color:var(--muted);">请输入服务端启动时显示的访问 Token（或使用服务端提供的快捷登录链接）。</p>
-      <input type="password" id="tokenInput" placeholder="输入访问 Token" />
-      <div id="authError" style="color:var(--err);font-size:12px;display:none;"></div>
-      <div class="modal-actions">
-        <button class="btn btn-primary" id="saveTokenBtn">验证并进入</button>
+    <div class="modal" style="max-width:440px;">
+      <!-- Step 1: Server SSH/Linux Password Verification -->
+      <div id="serverStepBox" style="display:none;flex-direction:column;gap:12px;">
+        <span class="auth-step-badge">第 1 步 / 共 2 步 · 服务器验证</span>
+        <h3>登录服务器</h3>
+        <p style="margin:0;color:var(--muted);">请输入当前服务器的系统账号与密码（例如 <code>root</code>），验证通过后才能进入网页。</p>
+        <label class="auth-field">
+          <span>服务器用户名</span>
+          <input type="text" id="serverUserInput" placeholder="root" autocomplete="username" />
+        </label>
+        <label class="auth-field">
+          <span>服务器密码</span>
+          <input type="password" id="serverPassInput" placeholder="输入服务器登录密码" autocomplete="current-password" />
+        </label>
+        <div id="serverAuthError" style="color:var(--err);font-size:12px;display:none;"></div>
+        <div class="modal-actions">
+          <button class="btn btn-primary" id="serverLoginBtn">验证并连接服务器</button>
+        </div>
+      </div>
+
+      <!-- Step 2: Web Account Login / Register -->
+      <div id="accountStepBox" style="display:none;flex-direction:column;gap:12px;">
+        <span class="auth-step-badge" id="accountStepBadge">第 2 步 / 共 2 步 · 个人账号</span>
+        <h3>登录或注册你的账号</h3>
+        <p style="margin:0;color:var(--muted);">服务器已验证（<span id="verifiedServerLabel"></span>）。登录后可查看你之前的全部对话记录。</p>
+        <div class="auth-tabs">
+          <button type="button" class="auth-tab active" id="tabLoginBtn">登录已有账号</button>
+          <button type="button" class="auth-tab" id="tabRegisterBtn">注册新账号</button>
+        </div>
+        <label class="auth-field">
+          <span>账号名（2-32 位字母/数字/._-）</span>
+          <input type="text" id="accountUserInput" placeholder="输入账号名" autocomplete="username" />
+        </label>
+        <label class="auth-field">
+          <span>密码（至少 4 位）</span>
+          <input type="password" id="accountPassInput" placeholder="输入密码" autocomplete="current-password" />
+        </label>
+        <label class="auth-field" id="accountConfirmWrap" style="display:none;">
+          <span>确认密码</span>
+          <input type="password" id="accountConfirmInput" placeholder="再次输入密码" autocomplete="new-password" />
+        </label>
+        <div id="accountAuthError" style="color:var(--err);font-size:12px;display:none;"></div>
+        <div class="modal-actions" style="justify-content:space-between;">
+          <button class="btn" type="button" id="backToServerBtn">切换服务器用户</button>
+          <button class="btn btn-primary" type="button" id="accountSubmitBtn">登录进入</button>
+        </div>
+      </div>
+
+      <!-- Token Mode -->
+      <div id="tokenStepBox" style="display:none;flex-direction:column;gap:12px;">
+        <h3>连接服务器认证</h3>
+        <p style="margin:0;color:var(--muted);">请输入服务端启动时显示的访问 Token（或使用服务端提供的快捷登录链接）。</p>
+        <input type="password" id="tokenInput" placeholder="输入访问 Token" />
+        <div id="authError" style="color:var(--err);font-size:12px;display:none;"></div>
+        <div class="modal-actions">
+          <button class="btn btn-primary" id="saveTokenBtn">验证并进入</button>
+        </div>
       </div>
     </div>
   </div>
@@ -554,7 +660,10 @@
     const TOKEN_KEY = "claudetool_web_token";
     const state = {
       token: localStorage.getItem(TOKEN_KEY) || "",
+      authMode: "accounts",
       authRequired: true,
+      authStatus: null,
+      accountMode: "login", // login | register
       config: null,
       workspaces: [],
       sessions: [],
@@ -644,31 +753,81 @@
 
     async function apiFetch(path, options = {}) {
       const res = await fetch(path, {
+        credentials: "same-origin",
         ...options,
         headers: authHeaders(options.headers || {}),
       });
       if (res.status === 401) {
-        openAuthModal("Token 无效或已过期，请重新输入");
+        await refreshAuthAndPrompt("登录已失效或未认证，请重新验证");
         throw new Error("未授权");
       }
       return res;
     }
 
-    function openAuthModal(errMsg = "") {
-      $("tokenInput").value = state.token || "";
-      const errEl = $("authError");
-      if (errMsg) {
-        errEl.textContent = errMsg;
-        errEl.style.display = "block";
+    function setBoxError(elId, msg) {
+      const el = $(elId);
+      if (msg) {
+        el.textContent = msg;
+        el.style.display = "block";
       } else {
-        errEl.style.display = "none";
+        el.style.display = "none";
       }
+    }
+
+    function showAuthStep(step, errMsg = "") {
+      $("serverStepBox").style.display = step === "server" ? "flex" : "none";
+      $("accountStepBox").style.display = step === "account" ? "flex" : "none";
+      $("tokenStepBox").style.display = step === "token" ? "flex" : "none";
+      setBoxError("serverAuthError", step === "server" ? errMsg : "");
+      setBoxError("accountAuthError", step === "account" ? errMsg : "");
+      setBoxError("authError", step === "token" ? errMsg : "");
       $("authModal").classList.add("open");
-      setTimeout(() => $("tokenInput").focus(), 50);
+      if (step === "server") {
+        if (!$("serverUserInput").value && state.authStatus && state.authStatus.default_server_user) {
+          $("serverUserInput").value = state.authStatus.default_server_user;
+        }
+        setTimeout(() => $("serverPassInput").focus(), 50);
+      } else if (step === "account") {
+        $("verifiedServerLabel").textContent = (state.authStatus && state.authStatus.server_user) || "已验证";
+        setTimeout(() => $("accountUserInput").focus(), 50);
+      } else if (step === "token") {
+        $("tokenInput").value = state.token || "";
+        setTimeout(() => $("tokenInput").focus(), 50);
+      }
+    }
+
+    function setAccountTab(mode) {
+      state.accountMode = mode;
+      $("tabLoginBtn").classList.toggle("active", mode === "login");
+      $("tabRegisterBtn").classList.toggle("active", mode === "register");
+      $("accountConfirmWrap").style.display = mode === "register" ? "flex" : "none";
+      $("accountSubmitBtn").textContent = mode === "register" ? "注册并进入" : "登录进入";
+      setBoxError("accountAuthError", "");
+    }
+
+    function openAuthModal(errMsg = "") {
+      if (state.authMode === "token") {
+        showAuthStep("token", errMsg);
+      } else if (state.authStatus && state.authStatus.server_verified) {
+        showAuthStep("account", errMsg);
+      } else {
+        showAuthStep("server", errMsg);
+      }
     }
 
     function closeAuthModal() {
       $("authModal").classList.remove("open");
+    }
+
+    async function refreshAuthAndPrompt(errMsg = "") {
+      try {
+        const res = await fetch("/api/auth/status", { credentials: "same-origin" });
+        state.authStatus = await res.json();
+        state.authMode = state.authStatus.auth_mode || "accounts";
+      } catch {
+        // fallback
+      }
+      openAuthModal(errMsg);
     }
 
     function updateStatus(mode, text) {
@@ -692,14 +851,33 @@
     async function bootstrap() {
       absorbHashToken();
       try {
-        const healthRes = await fetch("/api/health");
+        const [healthRes, authRes] = await Promise.all([
+          fetch("/api/health", { credentials: "same-origin" }),
+          fetch("/api/auth/status", { credentials: "same-origin" }),
+        ]);
         const health = await healthRes.json();
+        state.authStatus = await authRes.json();
+        state.authMode = state.authStatus.auth_mode || health.auth_mode || "accounts";
         state.authRequired = Boolean(health.auth_required);
-        $("tokenBtn").style.display = state.authRequired ? "inline-flex" : "none";
-        if (state.authRequired && !state.token) {
+        $("tokenBtn").style.display = state.authMode === "token" ? "inline-flex" : "none";
+
+        if (state.authMode === "token" && !state.token) {
           updateStatus("warn", "需要 Token");
-          openAuthModal();
+          showAuthStep("token");
           return;
+        }
+        if (state.authMode === "accounts") {
+          if (!state.authStatus.server_verified) {
+            updateStatus("warn", "请先验证服务器");
+            showAuthStep("server");
+            return;
+          }
+          if (!state.authStatus.logged_in) {
+            updateStatus("warn", "请登录或注册账号");
+            setAccountTab(state.authStatus.has_users ? "login" : "register");
+            showAuthStep("account");
+            return;
+          }
         }
         await loadServerState();
       } catch (err) {
@@ -718,6 +896,13 @@
       state.workspaces = wsData.workspaces || [];
       const sesData = await sesRes.json();
       state.sessions = sesData.sessions || [];
+
+      if (state.config.auth && state.config.auth.auth_mode === "accounts" && state.config.auth.username) {
+        $("userBar").style.display = "flex";
+        $("currentUserLabel").textContent = state.config.auth.username;
+      } else {
+        $("userBar").style.display = "none";
+      }
 
       populateControls();
       renderSessionList();
@@ -1116,7 +1301,9 @@
     function openApiDocs() {
       const origin = location.origin;
       const tok = state.token || "<YOUR_TOKEN>";
-      const authLine = state.authRequired ? `  -H "Authorization: Bearer ${tok}" \\\n` : "";
+      const authLine = state.authMode === "token"
+        ? `  -H "Authorization: Bearer ${tok}" \\\n`
+        : (state.authMode === "accounts" ? `  -b cookies.txt \\\n` : "");
       $("curlSyncPre").textContent =
 `curl -X POST "${origin}/api/chat" \\
 ${authLine}  -H "Content-Type: application/json" \\
@@ -1132,6 +1319,102 @@ ${authLine}  -H "Content-Type: application/json" \\
 ${authLine}  -H "Content-Type: application/json" \\
   -d '{"model": "claude-code", "messages": [{"role": "user", "content": "hello"}], "stream": true}'`;
       $("apiModal").classList.add("open");
+    }
+
+    async function submitServerLogin() {
+      const username = $("serverUserInput").value.trim();
+      const password = $("serverPassInput").value;
+      if (!username || !password) {
+        setBoxError("serverAuthError", "请输入服务器用户名和密码");
+        return;
+      }
+      setBoxError("serverAuthError", "");
+      $("serverLoginBtn").disabled = true;
+      try {
+        const res = await fetch("/api/auth/server-login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setBoxError("serverAuthError", data.error || "验证失败");
+          return;
+        }
+        $("serverPassInput").value = "";
+        state.authStatus = {
+          ...(state.authStatus || {}),
+          server_verified: true,
+          server_user: data.server_user,
+          has_users: data.has_users,
+        };
+        setAccountTab(data.has_users ? "login" : "register");
+        showAuthStep("account");
+      } catch (err) {
+        setBoxError("serverAuthError", "网络请求失败：" + err.message);
+      } finally {
+        $("serverLoginBtn").disabled = false;
+      }
+    }
+
+    async function submitAccountAuth() {
+      const username = $("accountUserInput").value.trim();
+      const password = $("accountPassInput").value;
+      const isReg = state.accountMode === "register";
+      if (!username || !password) {
+        setBoxError("accountAuthError", "请输入账号名和密码");
+        return;
+      }
+      if (isReg && password !== $("accountConfirmInput").value) {
+        setBoxError("accountAuthError", "两次输入的密码不一致");
+        return;
+      }
+      setBoxError("accountAuthError", "");
+      $("accountSubmitBtn").disabled = true;
+      try {
+        const endpoint = isReg ? "/api/auth/register" : "/api/auth/login";
+        const res = await fetch(endpoint, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (res.status === 403) {
+            showAuthStep("server", data.error || "请先验证服务器");
+            return;
+          }
+          setBoxError("accountAuthError", data.error || "操作失败");
+          return;
+        }
+        $("accountPassInput").value = "";
+        $("accountConfirmInput").value = "";
+        state.currentSessionId = null;
+        state.currentSession = null;
+        closeAuthModal();
+        await loadServerState();
+      } catch (err) {
+        setBoxError("accountAuthError", "网络请求失败：" + err.message);
+      } finally {
+        $("accountSubmitBtn").disabled = false;
+      }
+    }
+
+    async function logoutAccount(fullLock = false) {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ full: fullLock }),
+      });
+      state.currentSessionId = null;
+      state.currentSession = null;
+      state.sessions = [];
+      renderSessionList();
+      renderEmptySession();
+      await refreshAuthAndPrompt();
     }
 
     $("newSessionBtn").onclick = createNewSession;
@@ -1150,6 +1433,22 @@ ${authLine}  -H "Content-Type: application/json" \\
     $("tokenInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") $("saveTokenBtn").click();
     });
+    $("serverLoginBtn").onclick = submitServerLogin;
+    $("serverPassInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") submitServerLogin();
+    });
+    $("tabLoginBtn").onclick = () => setAccountTab("login");
+    $("tabRegisterBtn").onclick = () => setAccountTab("register");
+    $("accountSubmitBtn").onclick = submitAccountAuth;
+    $("accountPassInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && state.accountMode === "login") submitAccountAuth();
+    });
+    $("accountConfirmInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") submitAccountAuth();
+    });
+    $("backToServerBtn").onclick = () => showAuthStep("server");
+    $("logoutUserBtn").onclick = () => logoutAccount(false);
+    $("lockServerBtn").onclick = () => logoutAccount(true);
 
     promptInput.addEventListener("compositionstart", () => { state.composing = true; });
     promptInput.addEventListener("compositionend", () => { state.composing = false; });

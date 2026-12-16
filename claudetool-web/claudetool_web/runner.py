@@ -142,13 +142,15 @@ class SessionStore:
         validate_session_id(session_id)
         return self.sessions_dir / f"{session_id}.json"
 
-    def list_sessions(self) -> list[dict]:
+    def list_sessions(self, *, owner: str | None = None) -> list[dict]:
         with self._lock:
             items: list[dict] = []
             for path in self.sessions_dir.glob("*.json"):
                 try:
                     data = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
+                    continue
+                if owner is not None and data.get("owner", "_default") != owner:
                     continue
                 items.append(self._summary(data))
             items.sort(key=lambda s: s.get("updated_at", ""), reverse=True)
@@ -165,6 +167,7 @@ class SessionStore:
                 break
         return {
             "id": data["id"],
+            "owner": data.get("owner", "_default"),
             "title": data.get("title") or "新对话",
             "cwd": data.get("cwd"),
             "claude_session_id": data.get("claude_session_id"),
@@ -186,6 +189,7 @@ class SessionStore:
         permission_mode: str | None = None,
         system_prompt: str | None = None,
         session_id: str | None = None,
+        owner: str = "_default",
     ) -> dict:
         with self._lock:
             sid = validate_session_id(session_id) if session_id else uuid.uuid4().hex[:16]
@@ -195,6 +199,7 @@ class SessionStore:
             now = utc_now_iso()
             session = {
                 "id": sid,
+                "owner": owner,
                 "title": (title or "").strip() or "新对话",
                 "cwd": str(cwd),
                 "claude_session_id": None,
@@ -209,12 +214,15 @@ class SessionStore:
             save_json(path, session)
             return session
 
-    def get_session(self, session_id: str) -> dict | None:
+    def get_session(self, session_id: str, *, owner: str | None = None) -> dict | None:
         with self._lock:
             path = self._path_for(session_id)
             if not path.exists():
                 return None
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if owner is not None and data.get("owner", "_default") != owner:
+                return None
+            return data
 
     def save_session(self, session: dict) -> dict:
         with self._lock:
@@ -232,9 +240,10 @@ class SessionStore:
         model: str | None = None,
         permission_mode: str | None = None,
         system_prompt: str | None = None,
+        owner: str | None = None,
     ) -> dict | None:
         with self._lock:
-            session = self.get_session(session_id)
+            session = self.get_session(session_id, owner=owner)
             if session is None:
                 return None
             if title is not None:
@@ -251,11 +260,11 @@ class SessionStore:
                 session["system_prompt"] = system_prompt.strip() or None
             return self.save_session(session)
 
-    def delete_session(self, session_id: str) -> bool:
+    def delete_session(self, session_id: str, *, owner: str | None = None) -> bool:
         with self._lock:
-            path = self._path_for(session_id)
-            if not path.exists():
+            if self.get_session(session_id, owner=owner) is None:
                 return False
+            path = self._path_for(session_id)
             path.unlink()
             return True
 
@@ -457,6 +466,7 @@ class ClaudeRunner:
         session_id: str,
         prompt: str,
         *,
+        owner: str | None = None,
         model: str | None = None,
         permission_mode: str | None = None,
         allowed_tools: list[str] | None = None,
@@ -468,7 +478,7 @@ class ClaudeRunner:
         if not cleaned_prompt:
             raise ValueError("消息内容不能为空")
 
-        session = self.store.get_session(session_id)
+        session = self.store.get_session(session_id, owner=owner)
         if session is None:
             raise KeyError(f"会话不存在：{session_id}")
 
