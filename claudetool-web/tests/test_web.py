@@ -586,6 +586,22 @@ class WebApiTests(unittest.TestCase):
             st, forbidden = call_with(bob, "POST", "/api/sessions", {"cwd": expected_alice})
             self.assertEqual(forbidden.get("error") is not None, True)
             self.assertEqual(st, 403)
+
+            # Legacy session whose saved cwd was outside the independent workspace auto-migrates
+            legacy = srv.context.store.create_session(cwd=self.root, title="legacy", owner="alice")
+            legacy["cwd"] = str(self.root / "old-tool-dir")
+            srv.context.store.save_session(legacy)
+            st, legacy_detail = call_with(alice, "GET", f"/api/sessions/{legacy['id']}")
+            self.assertEqual(st, 200)
+            self.assertEqual(legacy_detail["session"]["cwd"], expected_alice)
+            st, legacy_chat = call_with(
+                alice,
+                "POST",
+                f"/api/sessions/{legacy['id']}/chat",
+                {"prompt": "migrated ok", "stream": False},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(legacy_chat["result"], "echo:migrated ok")
         finally:
             srv.shutdown()
             srv.server_close()

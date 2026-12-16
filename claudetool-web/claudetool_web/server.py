@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import queue
 import secrets
-import socket
 import ssl
 import sys
 import time
@@ -388,6 +387,12 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             if session is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "会话不存在"})
                 return
+            if not self.ctx.config.custom_cwd and not self.ctx.config.explicit_roots and not self.ctx.config.allow_any_cwd:
+                try:
+                    self.ctx.config.resolve_cwd(session.get("cwd"), owner=owner)
+                except (ValueError, PermissionError):
+                    session["cwd"] = str(self.ctx.config.default_cwd_for(owner))
+                    self.ctx.store.save_session(session)
             session["is_running"] = self.ctx.runner.is_running(rest)
             self._send_json(HTTPStatus.OK, {"session": session})
             return
@@ -1052,18 +1057,6 @@ def create_server_from_args(args: argparse.Namespace, extra_args: list[str] | No
     return server, token
 
 
-def _detect_lan_ip() -> str | None:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("8.8.8.8", 80))
-            ip = sock.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
-    except OSError:
-        return None
-    return None
-
-
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if "--" in arguments:
@@ -1094,10 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
         say(f"警告：暂未检测到 '{server.context.config.claude_command}'，请确认服务器已安装并配置好 Claude Code")
 
     if bind_host in ("0.0.0.0", "::", ""):
-        lan_ip = _detect_lan_ip()
-        urls = [f"http://127.0.0.1:{bind_port}/"]
-        if lan_ip:
-            urls.insert(0, f"http://{lan_ip}:{bind_port}/")
+        urls = [f"http://<服务器IP>:{bind_port}/", f"http://127.0.0.1:{bind_port}/"]
     else:
         urls = [f"http://{bind_host}:{bind_port}/"]
 

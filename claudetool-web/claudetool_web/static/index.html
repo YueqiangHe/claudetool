@@ -1007,13 +1007,11 @@
       renderSessionMessages();
       if (state.currentSession.cwd) {
         const hasOpt = Array.from(cwdSelect.options).some((o) => o.value === state.currentSession.cwd);
-        if (!hasOpt) {
-          const opt = document.createElement("option");
-          opt.value = state.currentSession.cwd;
-          opt.textContent = state.currentSession.cwd;
-          cwdSelect.appendChild(opt);
+        if (hasOpt) {
+          cwdSelect.value = state.currentSession.cwd;
+        } else if (cwdSelect.options.length > 0) {
+          cwdSelect.value = cwdSelect.options[0].value;
         }
-        cwdSelect.value = state.currentSession.cwd;
       }
       modelInput.value = state.currentSession.model || "";
       permSelect.value = state.currentSession.permission_mode || (state.config && state.config.default_permission_mode) || "";

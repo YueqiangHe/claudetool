@@ -531,7 +531,14 @@ class ClaudeRunner:
         if session is None:
             raise KeyError(f"会话不存在：{session_id}")
 
-        cwd = self.config.resolve_cwd(session.get("cwd"), owner=session.get("owner"))
+        try:
+            cwd = self.config.resolve_cwd(session.get("cwd"), owner=session.get("owner"))
+        except (ValueError, PermissionError):
+            if not self.config.custom_cwd and not self.config.explicit_roots and not self.config.allow_any_cwd:
+                cwd = self.config.default_cwd_for(session.get("owner"))
+                session["cwd"] = str(cwd)
+            else:
+                raise
         run_id = uuid.uuid4().hex[:12]
         run = ActiveRun(run_id=run_id, session_id=session_id)
 
