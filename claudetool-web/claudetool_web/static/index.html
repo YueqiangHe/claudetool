@@ -534,6 +534,7 @@
         <label class="field-group">
           <span>工作目录</span>
           <select id="cwdSelect"></select>
+          <button class="btn btn-sm" id="newWorkspaceBtn" type="button" title="在你的独立工作区新建项目文件夹">+</button>
         </label>
         <label class="field-group">
           <span>模型</span>
@@ -1417,7 +1418,28 @@ ${authLine}  -H "Content-Type: application/json" \\
       await refreshAuthAndPrompt();
     }
 
+    async function createWorkspaceDir() {
+      const name = prompt("请输入新项目文件夹名称（将创建在你的独立工作区内）：");
+      if (!name || !name.trim()) return;
+      const res = await apiFetch("/api/workspaces", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || "创建工作目录失败");
+        return;
+      }
+      const wsRes = await apiFetch("/api/workspaces");
+      const wsData = await wsRes.json();
+      state.workspaces = wsData.workspaces || [];
+      populateControls();
+      cwdSelect.value = data.workspace.path;
+    }
+
     $("newSessionBtn").onclick = createNewSession;
+    $("newWorkspaceBtn").onclick = createWorkspaceDir;
     $("sendBtn").onclick = sendPrompt;
     $("stopBtn").onclick = stopGeneration;
     $("menuToggleBtn").onclick = () => $("sidebar").classList.toggle("open");

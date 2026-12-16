@@ -35,7 +35,9 @@ claudetool-web
 - `--token` / `--random-token`：切换为 API Token 模式（适合纯脚本/第三方客户端调用，支持 `CLAUDETOOL_WEB_TOKEN` 环境变量）。
 - `--no-auth`：关闭所有认证（仅限受信内网或本地调试）。
 - `--claude-command`：服务器上的 Claude Code 启动命令，默认 `claude`（支持自动回退到 `bash -lic` 加载 nvm/alias）。
-- `--cwd` / `--workspace-root` / `--allow-any-cwd`：设置默认工作目录与允许切换的工作区范围，防止越权访问。
+- `--cwd` / `--workspaces-dir` / `--workspace-root` / `--allow-any-cwd`：
+  - 默认不传 `--cwd` 时，会为每个账号分配**独立工作区**（`~/.cache/claudetool/web/workspaces/<账号名>`），与 `claudetool-web` 源码目录及账号/会话元数据隔离，可在网页顶部点击 `+` 新建项目子文件夹。
+  - 若明确指定 `--cwd` 或 `--workspace-root`，则使用指定目录并限制访问边界。
 - `--model` / `--permission-mode` / `--allowed-tools` / `--max-turns`：默认运行参数，额外参数可放在 `--` 后透传给 `claude`。
 - `--data-dir`：账号与会话数据持久化目录，默认 `~/.cache/claudetool/web`。
 

@@ -520,6 +520,76 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(health["status"], "ok")
 
+    def test_default_independent_per_user_workspaces(self) -> None:
+        data_dir = self.root / "webdata-isolated-ws"
+        args = argparse.Namespace(
+            host="127.0.0.1",
+            port=0,
+            token=None,
+            random_token=False,
+            no_auth=False,
+            server_user=["root"],
+            server_password="pw",
+            claude_command=shlex.join([sys.executable, str(self.fake_claude)]),
+            cwd=None,
+            workspaces_dir=None,
+            workspace_root=[],
+            allow_any_cwd=False,
+            data_dir=data_dir,
+            model=None,
+            permission_mode=None,
+            allowed_tools=None,
+            max_turns=None,
+            login_shell="never",
+            cors_origin=None,
+        )
+        srv, _ = create_server_from_args(args)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        def call_with(opener, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Content-Type": "application/json"} if body is not None else {}
+            req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            try:
+                with opener.open(req, timeout=10) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except HTTPError as err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+        try:
+            alice = build_opener(HTTPCookieProcessor(CookieJar()))
+            call_with(alice, "POST", "/api/auth/server-login", {"username": "root", "password": "pw"})
+            call_with(alice, "POST", "/api/auth/register", {"username": "alice", "password": "pw12"})
+
+            st, ws_alice = call_with(alice, "GET", "/api/workspaces")
+            self.assertEqual(st, 200)
+            expected_alice = str((data_dir / "workspaces" / "alice").resolve())
+            self.assertEqual(ws_alice["default_cwd"], expected_alice)
+            self.assertNotEqual(ws_alice["default_cwd"], str(Path.cwd().resolve()))
+
+            # Creating a project directory inside alice's workspace works; traversal fails
+            st, bad_ws = call_with(alice, "POST", "/api/workspaces", {"name": "../escape"})
+            self.assertEqual(st, 400)
+            st, mk_ws = call_with(alice, "POST", "/api/workspaces", {"name": "demo-app"})
+            self.assertEqual(st, 201)
+            self.assertEqual(mk_ws["workspace"]["path"], str((data_dir / "workspaces" / "alice" / "demo-app").resolve()))
+
+            # Bob gets his own separate workspace and cannot access alice's workspace
+            bob = build_opener(HTTPCookieProcessor(CookieJar()))
+            call_with(bob, "POST", "/api/auth/server-login", {"username": "root", "password": "pw"})
+            call_with(bob, "POST", "/api/auth/register", {"username": "bob", "password": "pw12"})
+            st, ws_bob = call_with(bob, "GET", "/api/workspaces")
+            self.assertEqual(st, 200)
+            self.assertEqual(ws_bob["default_cwd"], str((data_dir / "workspaces" / "bob").resolve()))
+            st, forbidden = call_with(bob, "POST", "/api/sessions", {"cwd": expected_alice})
+            self.assertEqual(forbidden.get("error") is not None, True)
+            self.assertEqual(st, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

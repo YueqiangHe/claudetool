@@ -343,8 +343,8 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "auth": self._auth_state(),
-                    "default_cwd": str(self.ctx.config.default_cwd),
-                    "workspace_roots": [str(p) for p in self.ctx.config.workspace_roots],
+                    "default_cwd": str(self.ctx.config.default_cwd_for(owner)),
+                    "workspace_roots": [str(p) for p in self.ctx.config.workspace_roots_for(owner)],
                     "allow_any_cwd": self.ctx.config.allow_any_cwd,
                     "default_model": self.ctx.config.default_model,
                     "default_permission_mode": self.ctx.config.default_permission_mode,
@@ -359,10 +359,10 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    "default_cwd": str(self.ctx.config.default_cwd),
-                    "workspace_roots": [str(p) for p in self.ctx.config.workspace_roots],
+                    "default_cwd": str(self.ctx.config.default_cwd_for(owner)),
+                    "workspace_roots": [str(p) for p in self.ctx.config.workspace_roots_for(owner)],
                     "allow_any_cwd": self.ctx.config.allow_any_cwd,
-                    "workspaces": self.ctx.config.list_workspaces(),
+                    "workspaces": self.ctx.config.list_workspaces(owner=owner),
                 },
             )
             return
@@ -425,9 +425,28 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
         if owner is None:
             return
 
+        if path == "/api/workspaces":
+            name = body.get("name")
+            if not isinstance(name, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请提供目录名称 name"})
+                return
+            try:
+                created = self.ctx.config.create_workspace(name, owner=owner)
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.CREATED,
+                {"workspace": {"path": str(created), "name": created.name, "kind": "project"}},
+            )
+            return
+
         if path == "/api/sessions":
             try:
-                cwd = self.ctx.config.resolve_cwd(body.get("cwd"))
+                cwd = self.ctx.config.resolve_cwd(body.get("cwd"), owner=owner)
                 session = self.ctx.store.create_session(
                     cwd=cwd,
                     title=body.get("title"),
@@ -596,7 +615,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.CONFLICT, {"error": "会话正在运行中，请先停止再修改"})
             return
         try:
-            new_cwd = self.ctx.config.resolve_cwd(body["cwd"]) if "cwd" in body else None
+            new_cwd = self.ctx.config.resolve_cwd(body["cwd"], owner=owner) if "cwd" in body else None
             updated = self.ctx.store.update_session(
                 session_id,
                 title=body.get("title") if "title" in body else None,
@@ -658,7 +677,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
             self._handle_session_chat(str(session_id), body, owner=owner, default_stream=False)
             return
         try:
-            cwd = self.ctx.config.resolve_cwd(body.get("cwd"))
+            cwd = self.ctx.config.resolve_cwd(body.get("cwd"), owner=owner)
             session = self.ctx.store.create_session(
                 cwd=cwd,
                 title=body.get("title"),
@@ -784,7 +803,7 @@ class ClaudeWebHandler(BaseHTTPRequestHandler):
     def _handle_openai_chat(self, body: dict, *, owner: str) -> None:
         try:
             prompt, system_prompt = _extract_openai_prompt(body.get("messages"))
-            cwd = self.ctx.config.resolve_cwd(body.get("cwd"))
+            cwd = self.ctx.config.resolve_cwd(body.get("cwd"), owner=owner)
         except PermissionError as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": {"message": str(exc)}})
             return
@@ -967,7 +986,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("CLAUDETOOL_CLAUDE_COMMAND", "claude"),
         help="服务器上的 Claude Code 启动命令，默认 claude",
     )
-    p.add_argument("--cwd", type=Path, default=Path.cwd(), help="默认工作目录，默认当前目录")
+    p.add_argument("--cwd", type=Path, default=None, help="可选：自定义默认工作目录；不传则自动使用独立工作区（与工具源码隔离）")
+    p.add_argument("--workspaces-dir", type=Path, default=None, help="可选：独立工作区根目录，默认 <data-dir>/workspaces")
     p.add_argument("--workspace-root", action="append", type=Path, default=[], help="允许切换的工作区根目录（可重复）")
     p.add_argument("--allow-any-cwd", action="store_true", help="允许切换到服务器任意目录")
     p.add_argument(
@@ -1000,6 +1020,7 @@ def create_server_from_args(args: argparse.Namespace, extra_args: list[str] | No
         workspace_roots=args.workspace_root,
         allow_any_cwd=args.allow_any_cwd,
         data_dir=args.data_dir,
+        workspaces_dir=getattr(args, "workspaces_dir", None),
         default_model=args.model,
         default_permission_mode=args.permission_mode,
         allowed_tools=allowed,
@@ -1061,7 +1082,12 @@ def main(argv: list[str] | None = None) -> int:
     probe = server.context.runner.inspect_claude()
     bind_host, bind_port = server.server_address[:2]
     say(f"服务已启动：监听 {bind_host}:{bind_port}")
-    say(f"默认工作目录：{server.context.config.default_cwd}")
+    if server.context.config.custom_cwd:
+        say(f"默认工作目录：{server.context.config.default_cwd}")
+    elif server.context.auth.auth_mode == "accounts":
+        say(f"独立工作区基目录：{server.context.config.workspaces_base}/<账号名>")
+    else:
+        say(f"独立工作区目录：{server.context.config.default_cwd}")
     if probe.get("available"):
         say(f"Claude Code 就绪：{probe.get('version') or probe.get('command')}")
     else:

@@ -66,10 +66,11 @@ def _extract_text_from_content(content: object) -> str:
 @dataclass
 class WebConfig:
     claude_command: str = "claude"
-    default_cwd: Path = field(default_factory=Path.cwd)
+    default_cwd: Path | None = None
     workspace_roots: list[Path] = field(default_factory=list)
     allow_any_cwd: bool = False
     data_dir: Path = field(default_factory=lambda: Path("~/.cache/claudetool/web").expanduser())
+    workspaces_dir: Path | None = None
     default_model: str | None = None
     default_permission_mode: str | None = None
     allowed_tools: list[str] = field(default_factory=list)
@@ -79,9 +80,24 @@ class WebConfig:
     extra_args: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        self.default_cwd = Path(self.default_cwd).expanduser().resolve()
         self.data_dir = Path(self.data_dir).expanduser().resolve()
-        roots = [Path(p).expanduser().resolve() for p in self.workspace_roots]
+        self.workspaces_base = (
+            Path(self.workspaces_dir).expanduser().resolve()
+            if self.workspaces_dir is not None
+            else (self.data_dir / "workspaces").resolve()
+        )
+        self.explicit_roots = [Path(p).expanduser().resolve() for p in self.workspace_roots]
+        self.custom_cwd = self.default_cwd is not None
+        if self.default_cwd is None:
+            if self.explicit_roots:
+                self.default_cwd = self.explicit_roots[0]
+            else:
+                self.default_cwd = (self.workspaces_base / "default").resolve()
+                self.default_cwd.mkdir(parents=True, exist_ok=True)
+        else:
+            self.default_cwd = Path(self.default_cwd).expanduser().resolve()
+
+        roots = list(self.explicit_roots)
         if not self.allow_any_cwd:
             if not roots:
                 roots = [self.default_cwd]
@@ -89,22 +105,55 @@ class WebConfig:
                 roots.append(self.default_cwd)
         self.workspace_roots = roots
 
-    def resolve_cwd(self, raw_cwd: str | None) -> Path:
+    def default_cwd_for(self, owner: str | None = None) -> Path:
+        if self.custom_cwd or self.explicit_roots:
+            return self.default_cwd  # type: ignore[return-value]
+        if not owner or owner == "_default":
+            folder = "default"
+        else:
+            folder = re.sub(r"[^A-Za-z0-9_.-]", "_", owner).strip("._") or "user"
+        path = (self.workspaces_base / folder).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def workspace_roots_for(self, owner: str | None = None) -> list[Path]:
+        if self.custom_cwd or self.explicit_roots:
+            return list(self.workspace_roots)
+        return [self.default_cwd_for(owner)]
+
+    def resolve_cwd(self, raw_cwd: str | None, *, owner: str | None = None) -> Path:
+        base = self.default_cwd_for(owner)
         if not raw_cwd:
-            target = self.default_cwd
+            target = base
         else:
             candidate = Path(raw_cwd).expanduser()
             if not candidate.is_absolute():
-                candidate = self.default_cwd / candidate
+                candidate = base / candidate
             target = candidate.resolve()
         if not target.exists() or not target.is_dir():
             raise ValueError(f"工作目录不存在：{target}")
         if not self.allow_any_cwd:
-            if not any(target == root or target.is_relative_to(root) for root in self.workspace_roots):
+            roots = self.workspace_roots_for(owner)
+            if not any(target == root or target.is_relative_to(root) for root in roots):
                 raise PermissionError(f"工作目录不在允许的范围内：{target}")
         return target
 
-    def list_workspaces(self, max_items: int = 200) -> list[dict[str, str]]:
+    def create_workspace(self, name: str, *, owner: str | None = None) -> Path:
+        cleaned = name.strip()
+        if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned or cleaned.startswith("."):
+            raise ValueError("目录名称无效（不能包含路径分隔符或以 . 开头）")
+        if not re.fullmatch(r"[A-Za-z0-9\u4e00-\u9fff_.-]{1,64}", cleaned):
+            raise ValueError("目录名称包含不支持的字符")
+        base = self.default_cwd_for(owner)
+        target = (base / cleaned).resolve()
+        if not self.allow_any_cwd:
+            roots = self.workspace_roots_for(owner)
+            if not any(target == root or target.is_relative_to(root) for root in roots):
+                raise PermissionError(f"工作目录不在允许的范围内：{target}")
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def list_workspaces(self, *, owner: str | None = None, max_items: int = 200) -> list[dict[str, str]]:
         entries: list[dict[str, str]] = []
         seen: set[Path] = set()
 
@@ -115,8 +164,8 @@ class WebConfig:
             seen.add(resolved)
             entries.append({"path": str(resolved), "name": resolved.name or str(resolved), "kind": kind})
 
-        add_dir(self.default_cwd, "default")
-        for root in self.workspace_roots:
+        add_dir(self.default_cwd_for(owner), "default")
+        for root in self.workspace_roots_for(owner):
             add_dir(root, "root")
             try:
                 for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
@@ -482,7 +531,7 @@ class ClaudeRunner:
         if session is None:
             raise KeyError(f"会话不存在：{session_id}")
 
-        cwd = self.config.resolve_cwd(session.get("cwd"))
+        cwd = self.config.resolve_cwd(session.get("cwd"), owner=session.get("owner"))
         run_id = uuid.uuid4().hex[:12]
         run = ActiveRun(run_id=run_id, session_id=session_id)
 
